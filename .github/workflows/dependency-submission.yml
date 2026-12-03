@@ -35,7 +35,7 @@ jobs:
             ':(exclude)samples/WasmDemo/**')
 
       - name: Submit NuGet dependencies
-        uses: advanced-security/component-detection-dependency-submission-action@v0.2.0
+        uses: advanced-security/component-detection-dependency-submission-action@v0.2.1
         with:
           fail-on-empty: 'true'
           detectorsCategories: NuGet
