@@ -512,6 +512,14 @@ public class KittyKeyboardCodecTests
     }
 
     [TestMethod]
+    public void Tokenize_ParameterizedCsiU_RestoresCursorOnlyWithoutEnhancedInput()
+    {
+        TestSeq.IsType<RestoreCursorToken>(TestSeq.Single(AnsiTokenizer.Tokenize("\x1b[1u")));
+        Assert.AreEqual(new UnrecognizedSequenceToken("\x1b[1u"),
+            TestSeq.Single(AnsiTokenizer.TokenizeEnhancedInput("\x1b[1u")));
+    }
+
+    [TestMethod]
     public void Encode_InvalidScalarOrEvent_Throws()
     {
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TerminalInputEncoder.EncodeKey(
