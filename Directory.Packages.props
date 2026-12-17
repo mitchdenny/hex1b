@@ -1,11 +1,11 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-    <AspireHostingVersion>17.0.0</AspireHostingVersion>
+    <AspireHostingVersion>17.0.2</AspireHostingVersion>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageVersion Include="Aspire.Hosting" Version="17.0.0" />
+    <PackageVersion Include="Aspire.Hosting" Version="17.0.2" />
     <PackageVersion Include="Aspire.Hosting.Azure.AppContainers" Version="$(AspireHostingVersion)" />
     <PackageVersion Include="Aspire.Hosting.JavaScript" Version="$(AspireHostingVersion)" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />

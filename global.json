@@ -1,6 +1,6 @@
 {
   "msbuild-sdks": {
-    "Aspire.AppHost.Sdk": "17.0.0",
+    "Aspire.AppHost.Sdk": "17.0.2",
     "MSTest.Sdk": "4.2.3"
   },
   "test": {
