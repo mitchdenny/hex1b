@@ -12,9 +12,7 @@ internal static class KittyKeyboardEncoder
         if (!Enum.IsDefined(input.EventType))
             throw new ArgumentOutOfRangeException(nameof(input), "Invalid keyboard event type.");
         if (flags == 0)
-            return input.EventType == Hex1bKeyEventType.Release ? "" :
-                TerminalInputEncoder.EncodeLegacyKey(
-                    input with { Key = RecoveryKey(input.Key, input.UnicodeKeyCode ?? 0) }, modes);
+            return input.EventType == Hex1bKeyEventType.Release ? "" : TerminalInputEncoder.EncodeLegacyKey(input, modes);
         var all = (flags & 8) != 0;
         var events = (flags & 2) != 0;
         var disambiguate = all || (flags & 1) != 0;
