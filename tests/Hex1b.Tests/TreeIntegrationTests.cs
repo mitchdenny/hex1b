@@ -596,6 +596,38 @@ public class TreeIntegrationTests
         Assert.IsTrue(IsFocused(snapshot, "Item 2"), "Item 2 should be focused after click");
     }
 
+    [TestMethod]
+    public async Task Tree_AutomationDoubleClick_WithoutRecentClick_ActivatesItem()
+    {
+        string? activated = null;
+
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithHex1bApp(
+                options => options.EnableMouse = true,
+                ctx => new TreeWidget([
+                    new TreeItemWidget("Item 1"),
+                    new TreeItemWidget("Item 2").OnActivated(_ => Volatile.Write(ref activated, "Item 2")),
+                    new TreeItemWidget("Item 3")
+                ]))
+            .WithHeadless()
+            .WithDimensions(60, 20)
+            .Build();
+
+        var runTask = terminal.RunAsync(TestContext.Current.CancellationToken);
+        await new Hex1bTerminalInputSequenceBuilder()
+            .WaitUntil(s => s.ContainsText("Item 2"), TimeSpan.FromSeconds(5), "tree to render")
+            // A synthesized double-click carries its own click count, so it must activate
+            // without depending on a preceding click inside the 500 ms multi-click window.
+            .DoubleClickAt(5, 1, MouseButton.Left)
+            .WaitUntil(_ => Volatile.Read(ref activated) is not null, TimeSpan.FromSeconds(5), "item to activate")
+            .Ctrl().Key(Hex1bKey.C)
+            .Build()
+            .ApplyAsync(terminal, TestContext.Current.CancellationToken);
+        await runTask;
+
+        Assert.AreEqual("Item 2", activated);
+    }
+
     #endregion
 
     #region Border Containment Tests

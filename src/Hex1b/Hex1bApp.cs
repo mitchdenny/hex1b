@@ -2314,8 +2314,15 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
         var distanceX = Math.Abs(mouseEvent.X - _lastClickX);
         var distanceY = Math.Abs(mouseEvent.Y - _lastClickY);
         
+        // Terminal-decoded input always reports ClickCount = 1. A larger value comes from
+        // synthesized events (e.g. automation DoubleClick/TripleClick) that already know their
+        // click count, so honor it rather than inferring it from wall-clock timing.
+        if (mouseEvent.ClickCount > 1)
+        {
+            _currentClickCount = Math.Min(mouseEvent.ClickCount, 3);
+        }
         // Check if this is a continuation of a multi-click sequence
-        if (mouseEvent.Button == _lastClickButton &&
+        else if (mouseEvent.Button == _lastClickButton &&
             timeSinceLastClick <= DoubleClickThresholdMs &&
             distanceX <= DoubleClickDistance &&
             distanceY <= DoubleClickDistance)
