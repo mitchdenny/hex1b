@@ -453,6 +453,31 @@ public class TerminalKeyboardMatrixTests
             Assert.AreEqual("\U0001f642", TestSeq.IsType<TextToken>(token).Text);
     }
 
+    [TestMethod]
+    [DataRow(1, "", true)]
+    [DataRow(8, "", true)]
+    [DataRow(1, "\x1b[97u", false)]
+    [DataRow(0, "\x1b[97u", false)]
+    public async Task Keyboard_CsiUInput_WorkloadFilterPreservesInputMeaning(int flags, string text, bool keyReport)
+    {
+        var workload = new RecordingWorkload();
+        var filter = new InputRecordingFilter();
+        var options = new Hex1bTerminalOptions { WorkloadAdapter = workload };
+        options.WorkloadFilters.Add(filter);
+        await using var terminal = new Hex1bTerminal(options);
+        if (flags != 0)
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[>{flags}u"));
+
+        var key = new Hex1bKeyEvent(Hex1bKey.None, text, Hex1bModifiers.None) { UnicodeKeyCode = 'a' };
+        await terminal.SendEventAsync(key, TestContext.Current.CancellationToken);
+
+        workload.AssertNext("1B5B393775", "CSI-u input");
+        var token = TestSeq.Single(filter.InputTokens);
+        Assert.AreEqual("\x1b[97u", keyReport
+            ? TestSeq.IsType<UnrecognizedSequenceToken>(token).Sequence
+            : TestSeq.IsType<TextToken>(token).Text);
+    }
+
     private sealed record KeyVector(Hex1bKey Key, string Normal, string? Cursor = null, string? Keypad = null);
 
     private sealed class InputRecordingFilter : IHex1bTerminalWorkloadFilter

@@ -1365,8 +1365,16 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         var encoding = evt is Hex1bMouseEvent && modes.MouseEncoding == TerminalMouseEncoding.Legacy
             ? Encoding.Latin1 : Encoding.UTF8;
         var text = encoding.GetString(bytes);
-        if (evt is Hex1bKeyEvent { Key: Hex1bKey.None, Modifiers: Hex1bModifiers.None } &&
-            (modes.KittyKeyboardFlags & 8) == 0)
+        var textEvent = evt is Hex1bKeyEvent { Key: Hex1bKey.None, Modifiers: Hex1bModifiers.None } &&
+            (modes.KittyKeyboardFlags & 8) == 0;
+        if ((modes.KittyKeyboardFlags & 31) != 0 && evt is Hex1bKeyEvent keyEvent &&
+            text.StartsWith("\x1b[", StringComparison.Ordinal) && text.EndsWith('u') &&
+            (!textEvent || text != keyEvent.Text))
+        {
+            // Output tokenization would interpret a Kitty key report as cursor restore.
+            tokens = [new UnrecognizedSequenceToken(text)];
+        }
+        else if (textEvent)
         {
             tokens = [new TextToken(text)];
         }

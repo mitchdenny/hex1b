@@ -10,6 +10,22 @@ namespace Hex1b.Tests;
 public class KittyKeyboardModeTests
 {
     [TestMethod]
+    [DataRow("\x1b[u")]
+    [DataRow("\x1b[1u")]
+    public async Task TerminalModes_LegacyCursorRestore_DoesNotChangeKeyboardModesOrReply(string restore)
+    {
+        var workload = new RecordingWorkload();
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[3;4H\x1b[s\x1b[1;1H" + restore));
+
+        using var snapshot = terminal.CreateSnapshot();
+        Assert.AreEqual(3, snapshot.CursorX);
+        Assert.AreEqual(2, snapshot.CursorY);
+        Assert.AreEqual(0, snapshot.KittyKeyboardFlags);
+        Assert.IsFalse(workload.Input.TryRead(out _));
+    }
+
+    [TestMethod]
     [DataRow("", "\x1b[?0u")]
     [DataRow("\x1b[=9u", "\x1b[?9u")]
     [DataRow("\x1b[=31u\x1b[=9;1u", "\x1b[?9u")]
