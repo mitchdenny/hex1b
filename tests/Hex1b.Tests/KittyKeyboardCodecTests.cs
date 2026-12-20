@@ -671,5 +671,5 @@ public class KittyKeyboardCodecTests
     }
 
     private static TerminalInputModes Modes(int flags, bool cursorMode = false)
-        => new(cursorMode, false, false, TerminalMouseTracking.None, TerminalMouseEncoding.Sgr, 80, 24, flags);
+        => new(cursorMode, false, false, TerminalMouseTracking.None, TerminalMouseEncoding.Sgr, 80, 24, (KittyKeyboardFlags)flags);
 }
