@@ -1,3 +1,4 @@
+using Hex1b.Input;
 using Hex1b.Layout;
 
 namespace Hex1b.Automation;
@@ -21,9 +22,11 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
 
     /// <summary>
     /// Gets the active screen's Kitty keyboard progressive enhancement flags.
-    /// Zero selects legacy keyboard encoding.
     /// </summary>
-    public int KittyKeyboardFlags { get; }
+    /// <remarks>
+    /// The value can include unnamed, reserved bits. Only the defined enhancements affect keyboard encoding.
+    /// </remarks>
+    public KittyKeyboardFlags KittyKeyboardFlags { get; }
 
     internal Hex1bTerminalSnapshot(Hex1bTerminal terminal)
         : this(terminal, scrollbackLines: 0, scrollbackWidth: ScrollbackWidth.CurrentTerminal, voidCell: TerminalCell.Empty)

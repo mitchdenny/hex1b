@@ -1366,8 +1366,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             ? Encoding.Latin1 : Encoding.UTF8;
         var text = encoding.GetString(bytes);
         var textEvent = evt is Hex1bKeyEvent { Key: Hex1bKey.None, Modifiers: Hex1bModifiers.None } &&
-            (modes.KittyKeyboardFlags & 8) == 0;
-        if ((modes.KittyKeyboardFlags & 31) != 0 && evt is Hex1bKeyEvent keyEvent &&
+            !modes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes);
+        if ((modes.KittyKeyboardFlags & KittyKeyboardFlags.All) != KittyKeyboardFlags.None &&
+            evt is Hex1bKeyEvent keyEvent &&
             text.StartsWith("\x1b[", StringComparison.Ordinal) && text.EndsWith('u') &&
             (!textEvent || text != keyEvent.Text))
         {
@@ -3866,7 +3867,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 if (keyboardMode.Apply(unrecognized.Sequence, out var keyboardQuery) && keyboardQuery &&
                     !_presentation.AnswersProtocolQueriesDirectly)
                 {
-                    _ = SendProtocolResponseAsync(Encoding.ASCII.GetBytes($"\x1b[?{keyboardMode.Flags}u"));
+                    _ = SendProtocolResponseAsync(Encoding.ASCII.GetBytes($"\x1b[?{(int)keyboardMode.Flags}u"));
                 }
                 break;
                 

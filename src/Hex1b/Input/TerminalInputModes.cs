@@ -8,4 +8,4 @@ internal readonly record struct TerminalInputModes(
     TerminalMouseEncoding MouseEncoding,
     int Width,
     int Height,
-    int KittyKeyboardFlags = 0);
+    KittyKeyboardFlags KittyKeyboardFlags = KittyKeyboardFlags.None);
