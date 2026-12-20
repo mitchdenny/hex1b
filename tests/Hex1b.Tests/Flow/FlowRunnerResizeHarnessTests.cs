@@ -290,13 +290,29 @@ public class FlowRunnerResizeHarnessTests
         // allowed to turn DECAWM back on.
         Assert.DoesNotContain("\x1b[?7h", perEventWrites);
 
-        // Wait for settle and assert DECAWM is re-enabled.
-        await Task.Delay(150);
-        var fullWrites = string.Concat(adapter.SnapshotWritesSince(beforeBurst));
-        Assert.Contains("\x1b[?7h", fullWrites);
+        // Wait for the settle pass to re-enable DECAWM. The settle delay
+        // runs on the thread pool, so poll rather than assume a fixed
+        // wall-clock budget is enough under CI load.
+        await WaitUntilAsync(
+            () => string.Concat(adapter.SnapshotWritesSince(beforeBurst)).Contains("\x1b[?7h", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(10),
+            () => "settle pass to re-enable DECAWM (ESC[?7h). Writes since burst: " +
+                  string.Concat(adapter.SnapshotWritesSince(beforeBurst)).Replace("\x1b", "ESC"));
 
         step!.Complete();
         await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout, Func<string> describeFailure)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (predicate()) return;
+            await Task.Delay(10);
+        }
+        if (predicate()) return;
+        throw new AssertFailedException($"Timed out waiting for {describeFailure()}");
     }
 }
 
