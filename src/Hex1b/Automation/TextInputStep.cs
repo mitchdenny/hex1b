@@ -20,6 +20,8 @@ public sealed record TextInputStep(string Text, TimeSpan DelayBetweenKeys) : Tes
             var evt = rune.IsBmp
                 ? CharToKeyEvent((char)rune.Value)
                 : new Hex1bKeyEvent(Hex1bKey.None, rune.ToString(), Hex1bModifiers.None);
+            if (evt.Shift && terminal.InputModes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportAlternateKeys))
+                evt = evt with { ShiftedKeyCode = rune.Value };
             await terminal.SendEventAsync(evt, ct);
             
             if (DelayBetweenKeys > TimeSpan.Zero)
@@ -88,9 +90,6 @@ public sealed record TextInputStep(string Text, TimeSpan DelayBetweenKeys) : Tes
             _ => (Hex1bKey.None, Hex1bModifiers.None),
         };
         
-        return new Hex1bKeyEvent(key, c.ToString(), modifiers)
-        {
-            ShiftedKeyCode = Hex1bTerminalInputSequenceBuilder.GetShiftedKeyCode(key, modifiers)
-        };
+        return new Hex1bKeyEvent(key, c.ToString(), modifiers);
     }
 }
