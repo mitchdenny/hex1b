@@ -6,18 +6,15 @@ namespace Hex1b.Input;
 // Independently implemented from https://sw.kovidgoyal.net/kitty/keyboard-protocol/.
 internal static class KittyKeyboardEncoder
 {
-    internal static string Encode(Hex1bKeyEvent input, int flags, TerminalInputModes modes)
+    internal static string Encode(Hex1bKeyEvent input, KittyKeyboardFlags flags, TerminalInputModes modes)
     {
-        flags &= 31;
         if (!Enum.IsDefined(input.EventType))
             throw new ArgumentOutOfRangeException(nameof(input), "Invalid keyboard event type.");
-        if (flags == 0)
-            return input.EventType == Hex1bKeyEventType.Release ? "" :
-                TerminalInputEncoder.EncodeLegacyKey(
-                    input with { Key = RecoveryKey(input.Key, input.UnicodeKeyCode ?? 0) }, modes);
-        var all = (flags & 8) != 0;
-        var events = (flags & 2) != 0;
-        var disambiguate = all || (flags & 1) != 0;
+        if ((flags & KittyKeyboardFlags.All) == KittyKeyboardFlags.None)
+            return input.EventType == Hex1bKeyEventType.Release ? "" : TerminalInputEncoder.EncodeLegacyKey(input, modes);
+        var all = flags.HasFlag(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes);
+        var events = flags.HasFlag(KittyKeyboardFlags.ReportEventTypes);
+        var disambiguate = all || flags.HasFlag(KittyKeyboardFlags.DisambiguateEscapeCodes);
         var code = input.UnicodeKeyCode ?? KeyCode(input.Key);
         ValidateCode(code);
         if (input.ShiftedKeyCode is { } shiftedCode) ValidateCode(shiftedCode);
@@ -75,7 +72,8 @@ internal static class KittyKeyboardEncoder
 
         var (number, final) = WireKey(wireKey, wireCode, disambiguate);
         var keyField = number.ToString(CultureInfo.InvariantCulture);
-        if (final == 'u' && (flags & 4) != 0 && code != 0 && code is not (>= 57344 and <= 63743))
+        if (final == 'u' && flags.HasFlag(KittyKeyboardFlags.ReportAlternateKeys) &&
+            code != 0 && code is not (>= 57344 and <= 63743))
         {
             var shifted = input.Shift ? PrintableAlternate(input.ShiftedKeyCode) : null;
             var layout = PrintableAlternate(input.BaseLayoutKeyCode);
@@ -86,7 +84,7 @@ internal static class KittyKeyboardEncoder
         }
 
         var textCodes = new List<string>();
-        if (all && (flags & 16) != 0 && !release && final == 'u' &&
+        if (all && flags.HasFlag(KittyKeyboardFlags.ReportAssociatedText) && !release && final == 'u' &&
             !recoveryKey && code != 27 && (!functional || keypad))
             foreach (var rune in input.Text.EnumerateRunes())
                 if (!Rune.IsControl(rune))

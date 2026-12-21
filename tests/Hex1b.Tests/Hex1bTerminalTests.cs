@@ -1,6 +1,7 @@
 using System.Text;
 using System.Threading.Channels;
 using Hex1b.Input;
+using Hex1b.Tokens;
 using Hex1b.Widgets;
 using Microsoft.Extensions.Time.Testing;
 
@@ -245,6 +246,7 @@ public class Hex1bTerminalTests
     private sealed class RecordingDisposePresentationAdapter : IHex1bTerminalPresentationAdapter
     {
         public bool DisposeAsyncCalled { get; private set; }
+        public StringBuilder Output { get; } = new();
 
         public int Width => 80;
         public int Height => 24;
@@ -267,7 +269,11 @@ public class Hex1bTerminalTests
             remove { }
         }
 
-        public ValueTask WriteOutputAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) => ValueTask.CompletedTask;
+        public ValueTask WriteOutputAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+        {
+            Output.Append(Encoding.UTF8.GetString(data.Span));
+            return ValueTask.CompletedTask;
+        }
         public ValueTask<ReadOnlyMemory<byte>> ReadInputAsync(CancellationToken ct = default) => ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
         public ValueTask FlushAsync(CancellationToken ct = default) => ValueTask.CompletedTask;
         public ValueTask EnterRawModeAsync(CancellationToken ct = default) => ValueTask.CompletedTask;
@@ -456,6 +462,39 @@ public class Hex1bTerminalTests
 
         Assert.IsTrue(presentation.DisposeAsyncCalled);
         Assert.IsTrue(workload.DisposeAsyncCalled);
+    }
+
+    [TestMethod]
+    [DataRow(false, false, false)]
+    [DataRow(false, false, true)]
+    [DataRow(true, false, false)]
+    [DataRow(true, false, true)]
+    [DataRow(true, true, false)]
+    [DataRow(true, true, true)]
+    public async Task Dispose_AlternateScreenState_OnlyRestoresActiveBuffer(
+        bool enterAlternate, bool exitBeforeDisposal, bool syncDispose)
+    {
+        var presentation = new RecordingDisposePresentationAdapter();
+        await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
+        {
+            PresentationAdapter = presentation,
+            WorkloadAdapter = new RecordingDisposeWorkloadAdapter(),
+            DeferStart = true
+        });
+        if (enterAlternate)
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049h"));
+        if (exitBeforeDisposal)
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049l"));
+
+        if (syncDispose)
+            terminal.Dispose();
+        else
+            await terminal.DisposeAsync();
+
+        Assert.AreEqual(enterAlternate && !exitBeforeDisposal,
+            presentation.Output.ToString().Contains("\x1b[?1049l", StringComparison.Ordinal),
+            "Only an active alternate buffer should trigger a host cursor restore during disposal.");
+        Assert.IsFalse(terminal.InAlternateScreen);
     }
 
     [TestMethod]
@@ -721,7 +760,7 @@ public class Hex1bTerminalTests
     {
         var clock = new EscapeTimeProvider();
         await using var presentation = new QueuedInputPresentationAdapter();
-        using var workload = new Hex1bAppWorkloadAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation,
@@ -734,12 +773,14 @@ public class Hex1bTerminalTests
 
         presentation.EnqueueInput("\x1b");
         var first = await clock.Armed.Reader.ReadAsync(ct);
-        presentation.EnqueueInput("[97");
+        presentation.EnqueueInput("[1;");
         await clock.Armed.Reader.ReadAsync(ct);
         first.Fire();
-        presentation.EnqueueInput("u");
+        presentation.EnqueueInput("5R");
 
-        Assert.AreEqual(Hex1bKey.A, TestSeq.IsType<Hex1bKeyEvent>(await workload.InputEvents.ReadAsync(ct)).Key);
+        var f3 = TestSeq.IsType<Hex1bKeyEvent>(await workload.InputEvents.ReadAsync(ct));
+        Assert.AreEqual(Hex1bKey.F3, f3.Key);
+        Assert.AreEqual(Hex1bModifiers.Control, f3.Modifiers);
         Assert.IsFalse(workload.InputEvents.TryRead(out _));
     }
 
@@ -807,7 +848,7 @@ public class Hex1bTerminalTests
     {
         var clock = new EscapeTimeProvider();
         await using var presentation = new QueuedInputPresentationAdapter();
-        using var workload = new Hex1bAppWorkloadAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation,
@@ -829,6 +870,40 @@ public class Hex1bTerminalTests
 
         Assert.AreEqual("z", TestSeq.IsType<Hex1bKeyEvent>(await workload.InputEvents.ReadAsync(ct)).Text);
         Assert.AreEqual("a\x1b_Gi=123;OK\x1b\\\x1b[<0;5;10Mb", await paste.Paste.ReadToEndAsync(ct: ct));
+        Assert.IsTrue(paste.Paste.IsCompleted);
+        Assert.IsFalse(workload.InputEvents.TryRead(out _));
+    }
+
+    [TestMethod]
+    public async Task PresentationInput_SplitProtocolDuringPasteAcrossTimeout_PreservesNonTextDispatch()
+    {
+        var clock = new EscapeTimeProvider();
+        await using var presentation = new QueuedInputPresentationAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
+        {
+            PresentationAdapter = presentation,
+            WorkloadAdapter = workload,
+            TimeProvider = clock
+        });
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var ct = deadline.Token;
+
+        presentation.EnqueueInput("\x1b[200~a\x1b_Gi=123");
+        var paste = TestSeq.IsType<Hex1bPasteEvent>(await workload.InputEvents.ReadAsync(ct));
+        var timer = await clock.Armed.Reader.ReadAsync(ct);
+        timer.Fire();
+        presentation.EnqueueInput(";OK\x1b\\\x1b[<0;5;10");
+        timer = await clock.Armed.Reader.ReadAsync(ct);
+        timer.Fire();
+        presentation.EnqueueInput("Mb\x1b[201~z");
+
+        var mouse = TestSeq.IsType<Hex1bMouseEvent>(await workload.InputEvents.ReadAsync(ct));
+        Assert.AreEqual(MouseButton.Left, mouse.Button);
+        Assert.AreEqual(MouseAction.Down, mouse.Action);
+        Assert.AreEqual("z", TestSeq.IsType<Hex1bKeyEvent>(await workload.InputEvents.ReadAsync(ct)).Text);
+        Assert.AreEqual("ab", await paste.Paste.ReadToEndAsync(ct: ct));
         Assert.IsTrue(paste.Paste.IsCompleted);
         Assert.IsFalse(workload.InputEvents.TryRead(out _));
     }
@@ -1380,7 +1455,7 @@ public class Hex1bTerminalTests
     {
         var clock = new EscapeTimeProvider();
         await using var presentation = new QueuedInputPresentationAdapter();
-        using var workload = new Hex1bAppWorkloadAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload, TimeProvider = clock
@@ -1407,7 +1482,7 @@ public class Hex1bTerminalTests
     {
         var clock = new EscapeTimeProvider();
         await using var presentation = new QueuedInputPresentationAdapter();
-        using var workload = new Hex1bAppWorkloadAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload, TimeProvider = clock

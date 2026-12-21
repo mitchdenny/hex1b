@@ -230,6 +230,7 @@ public sealed class Hex1bTerminalAutomator
 
     /// <summary>Adds Super to the next key or mouse action.</summary>
     /// <returns>This automator.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Super, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalAutomator Super()
     {
         _pendingModifiers |= Hex1bModifiers.Super;
@@ -238,6 +239,7 @@ public sealed class Hex1bTerminalAutomator
 
     /// <summary>Adds Hyper to the next key or mouse action.</summary>
     /// <returns>This automator.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Hyper, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalAutomator Hyper()
     {
         _pendingModifiers |= Hex1bModifiers.Hyper;
@@ -246,6 +248,7 @@ public sealed class Hex1bTerminalAutomator
 
     /// <summary>Adds Meta to the next key or mouse action.</summary>
     /// <returns>This automator.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Meta, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalAutomator Meta()
     {
         _pendingModifiers |= Hex1bModifiers.Meta;
@@ -286,6 +289,10 @@ public sealed class Hex1bTerminalAutomator
     /// <param name="callerFilePath">Auto-captured caller file path.</param>
     /// <param name="callerLineNumber">Auto-captured caller line number.</param>
     /// <returns>A task that completes after sending the event.</returns>
+    /// <remarks>
+    /// The event is sent as supplied, apart from pending modifiers. No shifted key code is inferred
+    /// in Kitty alternate-key mode.
+    /// </remarks>
     /// <exception cref="ArgumentNullException">The event is null.</exception>
     public async Task KeyAsync(
         Hex1bKeyEvent keyEvent,

@@ -6,6 +6,8 @@ namespace Hex1b.Input;
 /// </summary>
 public sealed class InputBindingsBuilder
 {
+    internal bool IncludeHeldBindings { get; init; } = true;
+
     private readonly List<InputBinding> _bindings = [];
     private readonly List<CharacterBinding> _characterBindings = [];
     private readonly List<MouseBinding> _mouseBindings = [];

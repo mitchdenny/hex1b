@@ -239,7 +239,7 @@ public partial class InputRouterTests
         });
         var ring = new FocusRing();
         ring.Rebuild(node);
-        var state = new InputRouterState();
+        var state = new InputRouterState { SourceReportsReleases = true };
         var press = Hex1bKeyEvent.WithCtrl(Hex1bKey.A);
         try
         {
@@ -269,11 +269,49 @@ public partial class InputRouterTests
         node.BindingsConfig = b => b.Key(Hex1bKey.A).OnHold((_, _) => Interlocked.Increment(ref calls));
         var ring = new FocusRing();
         ring.Rebuild(node);
-        var state = new InputRouterState();
+        var state = new InputRouterState { SourceReportsReleases = true };
         await InputRouter.RouteInputAsync(node,
             Hex1bKeyEvent.Plain(Hex1bKey.A) with { EventType = Hex1bKeyEventType.Repeat }, ring, state);
         await state.StopKeyHoldsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(0, calls);
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow(false)]
+    public async Task RouteInput_UnconfirmedReleaseCapability_SkipsHoldBindingsAndCancelsOnDowngrade(bool? unsupported)
+    {
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallbackCalls = 0;
+        var node = new MockFocusableNode { IsFocused = true };
+        node.BindingsConfig = b =>
+        {
+            b.Key(Hex1bKey.A).Global().OnHold((_, token) => started.TrySetResult(token));
+            b.Key(Hex1bKey.A).Action(() => fallbackCalls++);
+        };
+        var ring = new FocusRing();
+        ring.Rebuild(node);
+        var state = new InputRouterState { SourceReportsReleases = unsupported };
+        var press = Hex1bKeyEvent.Plain(Hex1bKey.A);
+        try
+        {
+            await InputRouter.RouteInputAsync(node, press, ring, state);
+            Assert.AreEqual(1, fallbackCalls, "An unsupported hold must not shadow the ordinary binding.");
+            Assert.IsFalse(started.Task.IsCompleted);
+
+            state.SourceReportsReleases = true;
+            await InputRouter.RouteInputAsync(node, press, ring, state);
+            var token = await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(token.IsCancellationRequested);
+            state.SourceReportsReleases = unsupported;
+            Assert.IsTrue(token.IsCancellationRequested, "No physical release is guaranteed after a downgrade.");
+            await InputRouter.RouteInputAsync(node, press, ring, state);
+            Assert.AreEqual(2, fallbackCalls);
+        }
+        finally
+        {
+            await state.StopKeyHoldsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [TestMethod]
@@ -283,7 +321,7 @@ public partial class InputRouterTests
     [DataRow("capture")]
     [DataRow("release-capture")]
     [DataRow("rebuild")]
-    public async Task RouteInput_HeldKey_OwnershipChangesCancelWithoutReleaseReporting(string change)
+    public async Task RouteInput_HeldKey_OwnershipChangesCancelWithoutWaitingForRelease(string change)
     {
         var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = new MockFocusableNode { IsFocused = true };
@@ -295,7 +333,7 @@ public partial class InputRouterTests
         var ring = new FocusRing();
         ring.Rebuild(root);
         if (change == "release-capture") ring.CaptureInput(first);
-        var state = new InputRouterState();
+        var state = new InputRouterState { SourceReportsReleases = true };
         try
         {
             await InputRouter.RouteInputAsync(root, Hex1bKeyEvent.Plain(Hex1bKey.A), ring, state);
@@ -340,7 +378,7 @@ public partial class InputRouterTests
         };
         var ring = new FocusRing();
         ring.Rebuild(node);
-        var state = new InputRouterState();
+        var state = new InputRouterState { SourceReportsReleases = true };
         try
         {
             await InputRouter.RouteInputAsync(node, Hex1bKeyEvent.Plain(Hex1bKey.A), ring, state);
@@ -382,7 +420,7 @@ public partial class InputRouterTests
         });
         var ring = new FocusRing();
         ring.Rebuild(node);
-        var state = new InputRouterState();
+        var state = new InputRouterState { SourceReportsReleases = true };
         await InputRouter.RouteInputAsync(node, Hex1bKeyEvent.Plain(Hex1bKey.A), ring, state);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await InputRouter.RouteInputAsync(node, Hex1bKeyEvent.Plain(Hex1bKey.A) with { EventType = Hex1bKeyEventType.Release }, ring, state);
@@ -441,6 +479,7 @@ public partial class InputRouterTests
                 instance =>
                 {
                     app = instance;
+                    app.InputSourceReportsKeyReleases = true;
                     return _ => new ButtonWidget("Hold ready").InputBindings(b =>
                         b.Key(Hex1bKey.A).OnHold(async (_, token) =>
                         {
@@ -487,12 +526,16 @@ public partial class InputRouterTests
         await using var terminal = Hex1bTerminal.CreateBuilder()
             .WithHex1bApp(
                 options => workload = TestSeq.IsType<Hex1bAppWorkloadAdapter>(options.WorkloadAdapter),
-                _ => new ButtonWidget("Failure ready").InputBindings(b => b.Key(Hex1bKey.A).OnHold((_, token) =>
+                app =>
                 {
-                    if (cancellationFailure) token.Register(() => throw expected);
-                    started.TrySetResult();
-                    if (!cancellationFailure) throw expected;
-                })))
+                    app.InputSourceReportsKeyReleases = true;
+                    return _ => new ButtonWidget("Failure ready").InputBindings(b => b.Key(Hex1bKey.A).OnHold((_, token) =>
+                    {
+                        if (cancellationFailure) token.Register(() => throw expected);
+                        started.TrySetResult();
+                        if (!cancellationFailure) throw expected;
+                    }));
+                })
             .WithHeadless().WithDimensions(24, 4).Build();
         var run = terminal.RunAsync(cancellation.Token);
         try

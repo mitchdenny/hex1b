@@ -465,8 +465,10 @@ public sealed class TerminalWidgetHandle :
         await _terminal.SendEventAsync(evt, ct);
     }
 
-    // Presses forwarded to a child, tracked regardless of its current reporting mode so a
-    // repeat/release still reaches it after it enables event types mid-hold. Each entry records
+    internal bool ChildUsesLegacyKeyboard => _terminal?.InputModes.KittyKeyboardFlags is null or KittyKeyboardFlags.None;
+
+    // Enhanced presses forwarded to a child are tracked even before it enables event types,
+    // so a repeat/release still reaches it if its mode changes mid-hold. Each entry records
     // the terminal that actually received the press, so its release survives focus, capture,
     // node, handle-replacement and Reset/reattach changes without reaching a different child.
     // At the bound, the oldest press not known to be held is dropped without a release: a source
@@ -513,6 +515,7 @@ public sealed class TerminalWidgetHandle :
                 var identity = InputRouterState.KeyIdentity(key);
                 lock (_forwardedKeys)
                 {
+                    _forwardedKeys.RemoveAll(static k => !k.Recipient.AcceptsWorkloadInput);
                     // Refresh bookkeeping for a new press's capability epoch, but retain the
                     // earlier ownership until delivery succeeds. Live ownership is shared.
                     var existing = _forwardedKeys.Find(k => k.Identity == identity && k.Recipient == recipient);
@@ -633,6 +636,15 @@ public sealed class TerminalWidgetHandle :
     }
 
     internal bool HasAnyForwardedKeys => ForwardedKeyCount > 0;
+
+    internal bool HasForwardedKeysForOpenRecipients
+    {
+        get
+        {
+            lock (_forwardedKeys)
+                return _forwardedKeys.Exists(static k => k.Recipient.AcceptsWorkloadInput);
+        }
+    }
     
     /// <summary>
     /// Handles RIS (Reset to Initial State, ESC c) — clears terminal state that

@@ -94,8 +94,9 @@ public class KittyEmbeddedInputTests
                 .WaitUntil(s => s.ContainsText("Embedded ready"), TimeSpan.FromSeconds(5), "embedded app ready")
                 .Build().ApplyAsync(host);
             if (enhancedHost) host.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[>31u"));
-            Assert.AreEqual(enhancedHost ? 31 : 0, host.InputModes.KittyKeyboardFlags);
-            Assert.AreEqual(11, child.InputModes.KittyKeyboardFlags);
+            Assert.AreEqual(enhancedHost ? KittyKeyboardFlags.All : KittyKeyboardFlags.None, host.InputModes.KittyKeyboardFlags);
+            Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes | KittyKeyboardFlags.ReportEventTypes |
+                KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, child.InputModes.KittyKeyboardFlags);
             var press = Hex1bKeyEvent.Plain(Hex1bKey.A, 'a');
             appInput!.TryWriteInputEvent(press);
             await childWorkload.FirstWrite.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -120,6 +121,44 @@ public class KittyEmbeddedInputTests
     }
 
     [TestMethod]
+    public async Task RunAsync_LegacyEmbeddedBackpressure_DoesNotDelayAppInputOrTrackPress()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        await using var workload = new GatedWorkload { BlockFirstWrite = true };
+        await using var child = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload).WithDimensions(24, 4).WithTerminalWidget(out var handle).Build();
+        Hex1bAppWorkloadAdapter? appInput = null;
+        var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = Hex1bTerminal.CreateBuilder()
+            .WithHex1bApp(
+                options => appInput = TestSeq.IsType<Hex1bAppWorkloadAdapter>(options.WorkloadAdapter),
+                _ => new VStackWidget([new TextBlockWidget("Legacy embedded ready"), new TerminalWidget(handle)])
+                    .InputBindings(b => b.Key(Hex1bKey.F8).Global().Action(() => handled.TrySetResult())))
+            .WithHeadless().WithDimensions(30, 8).Build();
+        var run = host.RunAsync(cancellation.Token);
+        try
+        {
+            using var ready = await new Hex1bTerminalInputSequenceBuilder()
+                .WaitUntil(s => s.ContainsText("Legacy embedded ready"), TimeSpan.FromSeconds(5), "legacy embedded app ready")
+                .Build().ApplyAsync(host);
+            appInput!.SendKey(Hex1bKey.A, 'a');
+            await workload.FirstWrite.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            appInput.SendKey(Hex1bKey.F8);
+            await handled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(workload.Input.Reader.TryRead(out _), "The child write must still be blocked.");
+            workload.Unblock.TrySetResult();
+            Assert.AreEqual("a", await workload.ReadInputAsync());
+            Assert.IsFalse(handle.HasAnyForwardedKeys, "A legacy press has no release ownership.");
+        }
+        finally
+        {
+            workload.Unblock.TrySetResult();
+            cancellation.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task RunAsync_EmbeddedWriteFailure_IsNotMistakenForClosedAppInput(bool channelClosed)
@@ -127,8 +166,7 @@ public class KittyEmbeddedInputTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         Exception expected = channelClosed ? new ChannelClosedException() : new IOException("child write failed");
         await using var workload = new GatedWorkload { WriteFailure = expected };
-        await using var child = Hex1bTerminal.CreateBuilder()
-            .WithWorkload(workload).WithDimensions(24, 4).WithTerminalWidget(out var handle).Build();
+        await using var child = CreateEnhancedChild(workload, out var handle);
         Hex1bAppWorkloadAdapter? appInput = null;
         await using var host = Hex1bTerminal.CreateBuilder()
             .WithHex1bApp(
@@ -162,8 +200,7 @@ public class KittyEmbeddedInputTests
     {
         var expected = new IOException("child write failed");
         await using var workload = new GatedWorkload { WriteFailure = expected };
-        await using var child = Hex1bTerminal.CreateBuilder()
-            .WithWorkload(workload).WithDimensions(24, 4).WithTerminalWidget(out var handle).Build();
+        await using var child = CreateEnhancedChild(workload, out var handle);
         var node = new TerminalNode { Handle = handle, IsFocused = true };
         var ring = new FocusRing();
         ring.Rebuild(node);
@@ -966,6 +1003,35 @@ public class KittyEmbeddedInputTests
     }
 
     [TestMethod]
+    public async Task RouteInput_PressAfterReattach_PrunesClosedRecipientsBeforeTrackingNewPress()
+    {
+        await using var oldWorkload = new GatedWorkload();
+        await using var newWorkload = new GatedWorkload();
+        await using var oldChild = CreateEnhancedChild(oldWorkload, out _);
+        await using var newChild = CreateEnhancedChild(newWorkload, out _);
+        await using var handle = new TerminalWidgetHandle(24, 4);
+        var lifecycle = (ITerminalLifecycleAwarePresentationAdapter)handle;
+        lifecycle.TerminalCreated(oldChild);
+        var node = new TerminalNode { Handle = handle, IsFocused = true };
+        var ring = new FocusRing();
+        ring.Rebuild(node);
+        var state = new InputRouterState { SourceReportsReleases = true };
+
+        await InputRouter.RouteInputAsync(node, Hex1bKeyEvent.Plain(Hex1bKey.A, 'a'), ring, state);
+        Assert.AreEqual("\x1b[97u", await oldWorkload.ReadInputAsync());
+        handle.Reset();
+        await oldChild.DisposeAsync();
+        lifecycle.TerminalCreated(newChild);
+
+        await InputRouter.RouteInputAsync(node, Hex1bKeyEvent.Plain(Hex1bKey.B, 'b'), ring, state);
+        Assert.AreEqual("\x1b[98u", await newWorkload.ReadInputAsync());
+        Assert.AreEqual(1, handle.ForwardedKeyCount);
+        await state.ReleaseAllTerminalKeysAsync(CancellationToken.None);
+        Assert.AreEqual("\x1b[98;1:3u", await newWorkload.ReadInputAsync());
+        Assert.IsFalse(newWorkload.Input.Reader.TryRead(out _));
+    }
+
+    [TestMethod]
     public async Task RouteInput_UnattachedHandle_TracksNoPressAndReleaseBubbles()
     {
         await using var workload = new GatedWorkload();
@@ -1141,8 +1207,7 @@ public class KittyEmbeddedInputTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var expected = new ChannelClosedException();
         await using var workload = new GatedWorkload { BlockFirstWrite = true, WriteFailure = childFails ? expected : null };
-        await using var child = Hex1bTerminal.CreateBuilder()
-            .WithWorkload(workload).WithDimensions(24, 4).WithTerminalWidget(out var handle).Build();
+        await using var child = CreateEnhancedChild(workload, out var handle);
         Hex1bAppWorkloadAdapter? appInput = null;
         await using var host = Hex1bTerminal.CreateBuilder()
             .WithHex1bApp(

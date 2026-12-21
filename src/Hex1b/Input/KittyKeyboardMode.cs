@@ -17,9 +17,9 @@ internal sealed class KittyKeyboardMode
 {
     private const int MaxDepth = 128;
     private const int RetainedFlags = 127;
-    private readonly List<int> _stack = [];
+    private readonly List<KittyKeyboardFlags> _stack = [];
 
-    internal int Flags => _stack.Count == 0 ? 0 : _stack[^1];
+    internal KittyKeyboardFlags Flags => _stack.Count == 0 ? KittyKeyboardFlags.None : _stack[^1];
 
     internal void Reset() => _stack.Clear();
 
@@ -60,11 +60,11 @@ internal sealed class KittyKeyboardMode
         {
             if (_stack.Count == MaxDepth)
                 _stack.RemoveAt(0);
-            _stack.Add(value & RetainedFlags);
+            _stack.Add((KittyKeyboardFlags)(value & RetainedFlags));
         }
         else
         {
-            var flags = value & RetainedFlags;
+            var flags = (KittyKeyboardFlags)(value & RetainedFlags);
             var updated = mode switch
             {
                 1 => flags,

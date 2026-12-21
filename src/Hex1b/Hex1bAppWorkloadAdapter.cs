@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Threading.Channels;
 using System.Globalization;
@@ -28,11 +29,12 @@ namespace Hex1b;
 /// </list>
 /// </para>
 /// <para>
-/// Raw ingress buffers fragmented UTF-8 and escape sequences. A lone Escape or
-/// Alt+[ is resolved after 50 ms; legacy Alt+[ followed immediately by CSI-like
-/// text remains inherently ambiguous. Malformed or oversized control sequences
-/// are discarded rather than replayed as shortcuts. Bracketed paste contents
-/// are opaque, including protocol-looking text.
+/// When the host declares <see cref="TerminalCapabilities.SupportsKittyKeyboard"/>,
+/// raw ingress buffers fragmented UTF-8 and escape sequences. A lone Escape or
+/// Alt+[ is resolved after 50 ms. Malformed or oversized control sequences are
+/// discarded rather than replayed as shortcuts, and bracketed paste contents
+/// are treated as text. Without that declaration, raw input is decoded one
+/// Unicode scalar at a time as before.
 /// </para>
 /// </remarks>
 /// <example>
@@ -48,6 +50,7 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     private readonly Channel<Hex1bEvent> _inputChannel;
     private readonly ChannelReader<Hex1bEvent> _inputReader;
     private readonly SemaphoreSlim _rawInputWriteLock = new(1, 1);
+    private byte[] _pendingLegacyRawInput = [];
     private readonly Decoder _rawInputDecoder = Encoding.UTF8.GetDecoder();
     private readonly InputSequenceParser _rawInputParser = new();
     private PasteContext? _rawPaste;
@@ -62,7 +65,12 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     internal bool IsDisposed => _disposed;
     private bool _inTuiMode;
     private volatile bool _kittyKeyboardPushed;
-    private int _reportedKeyboardFlags = -1;
+    private const KittyKeyboardFlags UnconfirmedKeyboardFlags = (KittyKeyboardFlags)(-1);
+    private volatile KittyKeyboardFlags _reportedKeyboardFlags = UnconfirmedKeyboardFlags;
+    private const KittyKeyboardFlags ReleaseReportingFlags =
+        KittyKeyboardFlags.ReportEventTypes | KittyKeyboardFlags.ReportAllKeysAsEscapeCodes;
+    private static readonly string KittyKeyboardPush = FormattableString.Invariant($"\x1b[>{(int)KittyKeyboardFlags.All}u");
+    internal static readonly byte[] KittyKeyboardPushBytes = Encoding.ASCII.GetBytes(KittyKeyboardPush);
     private readonly object _sourceReportingLock = new();
     private bool? _inputSourceReportsKeyReleases;
     private Action<bool?>? _sourceReportingHandler;
@@ -79,16 +87,19 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         }
     }
 
-    internal void SetInputSourceReportsKeyReleases(bool? value)
+    internal void ClearKeyboardReporting(bool? reportsReleases)
     {
         lock (_sourceReportingLock)
         {
-            _inputChannel.Writer.TryWrite(new SourceReportingChange(value));
+            _reportedKeyboardFlags = UnconfirmedKeyboardFlags;
+            _kittyKeyboardPushed = false;
+            Interlocked.Increment(ref _keyboardQueryEpoch);
+            _inputChannel.Writer.TryWrite(new SourceReportingChange(reportsReleases));
         }
     }
 
-    internal bool? ConfirmedEnhancedInput => Volatile.Read(ref _reportedKeyboardFlags) is var flags && flags >= 0
-        ? (flags & 31) != 0 : null;
+    internal bool? ConfirmedEnhancedInput => _reportedKeyboardFlags is var flags && flags != UnconfirmedKeyboardFlags
+        ? (flags & KittyKeyboardFlags.All) != KittyKeyboardFlags.None : null;
 
     // Each push/query gets a new epoch carried on its output item. An effective-flags
     // report only confirms that epoch when its input arrived after the query left this
@@ -112,13 +123,20 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         if (token is not UnrecognizedSequenceToken { Sequence: var sequence } ||
             !sequence.StartsWith("\x1b[?", StringComparison.Ordinal) || !sequence.EndsWith('u'))
             return false;
-        if (_kittyKeyboardPushed && inputQueryEpoch != 0 &&
-            inputQueryEpoch == Volatile.Read(ref _keyboardQueryEpoch) && sequence.Length > 4 &&
+        if (inputQueryEpoch != 0 && sequence.Length > 4 &&
             int.TryParse(sequence.AsSpan(3, sequence.Length - 4), NumberStyles.None,
-                CultureInfo.InvariantCulture, out var flags) && flags is >= 0 and <= 127)
+                CultureInfo.InvariantCulture, out var value) && value is >= 0 and <= 127)
         {
-            Volatile.Write(ref _reportedKeyboardFlags, flags);
-            SetInputSourceReportsKeyReleases((flags & 10) == 10);
+            lock (_sourceReportingLock)
+            {
+                if (!_disposed && _kittyKeyboardPushed && inputQueryEpoch == Volatile.Read(ref _keyboardQueryEpoch))
+                {
+                    var flags = (KittyKeyboardFlags)value;
+                    _reportedKeyboardFlags = flags;
+                    _inputChannel.Writer.TryWrite(new SourceReportingChange(
+                        (flags & ReleaseReportingFlags) == ReleaseReportingFlags));
+                }
+            }
         }
         return true;
     }
@@ -498,6 +516,11 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         // Channel-based, no buffering needed
     }
 
+    internal void CompleteOutput()
+    {
+        _outputChannel.Writer.TryComplete();
+    }
+
     /// <summary>
     /// Channel of parsed input events from the terminal.
     /// </summary>
@@ -531,8 +554,7 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     /// </summary>
     public void EnterTuiMode()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_inTuiMode) return;
+        if (_disposed || _inTuiMode) return;
 
         // Standard TUI mode sequences
         var sb = new StringBuilder();
@@ -549,10 +571,10 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         }
         var pushKeyboard = Capabilities.SupportsKittyKeyboard;
         if (pushKeyboard)
-            sb.Append("\x1b[>31u\x1b[?u");
+            sb.Append(KittyKeyboardPush).Append("\x1b[?u");
         var queryEpoch = Interlocked.Increment(ref _keyboardQueryEpoch);
         _kittyKeyboardPushed = pushKeyboard;
-        Volatile.Write(ref _reportedKeyboardFlags, -1);
+        _reportedKeyboardFlags = UnconfirmedKeyboardFlags;
         try
         {
             if (!_disposed)
@@ -576,7 +598,8 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     {
         if (!_inTuiMode) return;
         var sb = new StringBuilder();
-        if (_kittyKeyboardPushed)
+        var popKeyboard = _kittyKeyboardPushed;
+        if (popKeyboard)
             sb.Append("\x1b[<u");
         if (Capabilities.SupportsBracketedPaste)
         {
@@ -590,11 +613,19 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         sb.Append("\x1b[0m");      // Reset text attributes (prevents inverted text from leaking)
         sb.Append("\x1b[?25h");    // Show cursor
         sb.Append("\x1b[?1049l");  // Exit alternate screen
-        Write(sb.ToString());
-        _kittyKeyboardPushed = false;
-        Interlocked.Increment(ref _keyboardQueryEpoch);
-        Volatile.Write(ref _reportedKeyboardFlags, -1);
-        SetInputSourceReportsKeyReleases(false);
+        if (popKeyboard)
+        {
+            ClearKeyboardReporting(false);
+            if (!_disposed)
+                EnqueueOutput(new WorkloadOutputItem(Encoding.UTF8.GetBytes(sb.ToString()), Tokens: null)
+                {
+                    PopsAppKeyboard = true
+                });
+        }
+        else
+        {
+            Write(sb.ToString());
+        }
         _inTuiMode = false;
     }
 
@@ -661,7 +692,6 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     /// <inheritdoc />
     public async ValueTask<WorkloadOutputItem> ReadOutputItemAsync(CancellationToken ct = default)
     {
-
         try
         {
             if (await _outputChannel.Reader.WaitToReadAsync(ct))
@@ -700,6 +730,12 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         try
         {
             if (_disposed) return;
+            if (!Capabilities.SupportsKittyKeyboard || _pendingLegacyRawInput.Length > 0)
+            {
+                foreach (var evt in DecodeLegacyRawInput(data))
+                    await _inputChannel.Writer.WriteAsync(evt, ct);
+                return;
+            }
             _rawInputGeneration++;
             _rawInputTimer?.Dispose();
             _rawInputTimer = null;
@@ -734,6 +770,35 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         {
             _rawInputWriteLock.Release();
         }
+    }
+
+    private List<Hex1bKeyEvent> DecodeLegacyRawInput(ReadOnlyMemory<byte> data)
+    {
+        var input = data;
+        if (_pendingLegacyRawInput.Length > 0)
+        {
+            var combined = new byte[_pendingLegacyRawInput.Length + data.Length];
+            _pendingLegacyRawInput.CopyTo(combined, 0);
+            data.CopyTo(combined.AsMemory(_pendingLegacyRawInput.Length));
+            input = combined;
+        }
+
+        var events = new List<Hex1bKeyEvent>();
+        var offset = 0;
+        while (offset < input.Length)
+        {
+            var status = Rune.DecodeFromUtf8(input.Span[offset..], out var rune, out var consumed);
+            if (status == OperationStatus.NeedMoreData)
+                break;
+            if (status == OperationStatus.InvalidData)
+                rune = Rune.ReplacementChar;
+            offset += consumed;
+            var evt = rune.IsBmp ? ParseKeyInput((char)rune.Value) : Hex1bKeyEvent.FromText(rune.ToString());
+            if (evt is not null)
+                events.Add(evt);
+        }
+        _pendingLegacyRawInput = input.Span[offset..].ToArray();
+        return events;
     }
 
     private void FlushRawInput(object? state)
@@ -904,13 +969,17 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         };
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Stops accepting input and output while leaving queued output readable until EOF.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         lock (_sourceReportingLock)
         {
+            _kittyKeyboardPushed = false;
+            _reportedKeyboardFlags = UnconfirmedKeyboardFlags;
             _inputSourceReportsKeyReleases = false;
             _sourceReportingHandler?.Invoke(false);
             _sourceReportingHandler = null;
@@ -922,7 +991,9 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         // writing mouse-disable and screen-restore sequences directly to the
         // presentation layer during its disposal to avoid race conditions.
 
-        _outputChannel.Writer.TryComplete();
+        // Disposal ends production, not consumption: terminal reset sequences
+        // already queued by the app must remain readable through EOF.
+        CompleteOutput();
         _inputChannel.Writer.TryComplete();
         Disconnected?.Invoke();
     }
@@ -932,5 +1003,31 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     {
         Dispose();
         return ValueTask.CompletedTask;
+    }
+
+    private static Hex1bKeyEvent? ParseKeyInput(char c)
+    {
+        return c switch
+        {
+            '\0' => new Hex1bKeyEvent(Hex1bKey.Spacebar, c, Hex1bModifiers.Control),
+            '\r' or '\n' => new Hex1bKeyEvent(Hex1bKey.Enter, c, Hex1bModifiers.None),
+            '\t' => new Hex1bKeyEvent(Hex1bKey.Tab, c, Hex1bModifiers.None),
+            '\x1b' => new Hex1bKeyEvent(Hex1bKey.Escape, c, Hex1bModifiers.None),
+            '\x7f' or '\b' => new Hex1bKeyEvent(Hex1bKey.Backspace, c, Hex1bModifiers.None),
+            ' ' => new Hex1bKeyEvent(Hex1bKey.Spacebar, c, Hex1bModifiers.None),
+            >= 'a' and <= 'z' => new Hex1bKeyEvent(
+                KeyMapper.ToHex1bKey((ConsoleKey)((int)ConsoleKey.A + (c - 'a'))), c, Hex1bModifiers.None),
+            >= 'A' and <= 'Z' => new Hex1bKeyEvent(
+                KeyMapper.ToHex1bKey((ConsoleKey)((int)ConsoleKey.A + (c - 'A'))), c, Hex1bModifiers.Shift),
+            >= '0' and <= '9' => new Hex1bKeyEvent(
+                KeyMapper.ToHex1bKey((ConsoleKey)((int)ConsoleKey.D0 + (c - '0'))), c, Hex1bModifiers.None),
+            '+' or '=' => new Hex1bKeyEvent(Hex1bKey.OemPlus, c, Hex1bModifiers.None),
+            '-' => new Hex1bKeyEvent(Hex1bKey.OemMinus, c, Hex1bModifiers.None),
+            ',' => new Hex1bKeyEvent(Hex1bKey.OemComma, c, Hex1bModifiers.None),
+            '.' => new Hex1bKeyEvent(Hex1bKey.OemPeriod, c, Hex1bModifiers.None),
+            '/' or '?' => new Hex1bKeyEvent(Hex1bKey.OemQuestion, c, Hex1bModifiers.None),
+            _ when !char.IsControl(c) => new Hex1bKeyEvent(Hex1bKey.None, c, Hex1bModifiers.None),
+            _ => null
+        };
     }
 }

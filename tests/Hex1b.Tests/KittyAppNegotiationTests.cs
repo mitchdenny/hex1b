@@ -10,6 +10,57 @@ namespace Hex1b.Tests;
 public class KittyAppNegotiationTests
 {
     [TestMethod]
+    [DataRow(2, false)]
+    [DataRow(10, true)]
+    public async Task RunAsync_PhysicalFlagsAndRelease_ControlOnHold(int reportedFlags, bool shouldHold)
+    {
+        await using var presentation = new KeyboardHost(supported: true) { ReportedFlags = reportedFlags };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextKey = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Hex1bApp? app = null;
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithHex1bApp(_ => { }, instance =>
+            {
+                app = instance;
+                return _ => new ButtonWidget("Hold ready").InputBindings(b =>
+                {
+                    b.Key(Hex1bKey.A).OnHold(async (_, token) =>
+                    {
+                        started.TrySetResult();
+                        try { await Task.Delay(Timeout.Infinite, token); }
+                        finally { released.TrySetResult(); }
+                    });
+                    b.Key(Hex1bKey.B).Action(_ => nextKey.TrySetResult());
+                });
+            })
+            .WithPresentation(presentation).WithDimensions(30, 8).Build();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var run = terminal.RunAsync(cancellation.Token);
+        try
+        {
+            using var ready = await new Hex1bTerminalInputSequenceBuilder()
+                .WaitUntil(s => s.ContainsText("Hold ready") && app!.InputSourceReportsKeyReleases == shouldHold,
+                    TimeSpan.FromSeconds(5), "physical flags and hold binding ready")
+                .Build().ApplyAsync(terminal);
+            presentation.EnqueueInput("\x1b[97u"u8.ToArray());
+            if (shouldHold)
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+            presentation.EnqueueInput("\x1b[97;1:3u\x1b[98u"u8.ToArray());
+            await nextKey.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+            if (shouldHold)
+                await released.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+            else
+                Assert.IsFalse(started.Task.IsCompleted);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [TestMethod]
     public async Task RunAsync_SupportWithoutHostReply_DoesNotConfirmEmulatedKeyboardStack()
     {
         await using var presentation = new KeyboardHost(supported: true) { ReportedFlags = null };
@@ -26,7 +77,7 @@ public class KittyAppNegotiationTests
         try
         {
             using var ready = await new Hex1bTerminalInputSequenceBuilder()
-                .WaitUntil(s => s.ContainsText("Unconfirmed source") && terminal.InputModes.KittyKeyboardFlags == 31,
+                .WaitUntil(s => s.ContainsText("Unconfirmed source") && terminal.InputModes.KittyKeyboardFlags == KittyKeyboardFlags.All,
                     TimeSpan.FromSeconds(5), "unconfirmed source ready")
                 .Build().ApplyAsync(terminal);
             Assert.IsFalse(((IHex1bTerminalPresentationAdapter)presentation).AnswersProtocolQueriesDirectly);
@@ -329,7 +380,7 @@ public class KittyAppNegotiationTests
         workload.EnterTuiMode();
         await presentation.Pushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         using var processed = await new Hex1bTerminalInputSequenceBuilder()
-            .WaitUntil(_ => terminal.InputModes.KittyKeyboardFlags == 31, TimeSpan.FromSeconds(5), "keyboard query processed")
+            .WaitUntil(_ => terminal.InputModes.KittyKeyboardFlags == KittyKeyboardFlags.All, TimeSpan.FromSeconds(5), "keyboard query processed")
             .Build().ApplyAsync(terminal);
         presentation.EnqueueInput("\x1b[1;5Rz"u8.ToArray());
         if (flags is not { } reportedFlags || (reportedFlags & 31) == 0)
@@ -356,6 +407,8 @@ public class KittyAppNegotiationTests
         Assert.AreEqual(supported, text.Contains("\x1b[>31u", StringComparison.Ordinal));
         if (supported)
             Assert.IsTrue(text.IndexOf("\x1b[?1049h", StringComparison.Ordinal) < text.IndexOf("\x1b[>31u", StringComparison.Ordinal));
+        else
+            Assert.AreEqual("\x1b[?1049h\x1b[?25l", text);
         workload.ExitTuiMode();
         workload.ExitTuiMode();
         Assert.IsTrue(workload.TryReadOutput(out var exit));
@@ -363,6 +416,8 @@ public class KittyAppNegotiationTests
         Assert.AreEqual(supported, text.Contains("\x1b[<u", StringComparison.Ordinal));
         if (supported)
             Assert.IsTrue(text.IndexOf("\x1b[<u", StringComparison.Ordinal) < text.IndexOf("\x1b[?1049l", StringComparison.Ordinal));
+        else
+            Assert.AreEqual("\x1b[0m\x1b[?25h\x1b[?1049l", text);
         Assert.IsFalse(workload.TryReadOutput(out _));
     }
 
@@ -390,8 +445,8 @@ public class KittyAppNegotiationTests
         Assert.AreEqual(0, await terminal.RunAsync().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.AreEqual(1, presentation.Pushes);
         Assert.AreEqual(1, presentation.Pops);
-        Assert.AreEqual(8, presentation.FlagsAfterPop);
-        Assert.AreEqual(4, presentation.Host.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, presentation.FlagsAfterPop);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, presentation.Host.InputModes.KittyKeyboardFlags);
         Assert.IsTrue(presentation.Trace.IndexOf("pop") < presentation.Trace.IndexOf("alt-exit"));
         Assert.IsTrue(presentation.Trace.IndexOf("alt-exit") < presentation.Trace.IndexOf("raw-exit"));
     }
@@ -415,8 +470,8 @@ public class KittyAppNegotiationTests
             await terminal.DisposeAsync();
         Assert.AreEqual(1, presentation.Pushes);
         Assert.AreEqual(1, presentation.Pops);
-        Assert.AreEqual(8, presentation.FlagsAfterPop);
-        Assert.AreEqual(4, presentation.Host.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, presentation.FlagsAfterPop);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, presentation.Host.InputModes.KittyKeyboardFlags);
         Assert.IsTrue(presentation.Trace.IndexOf("pop") < presentation.Trace.IndexOf("alt-exit"));
     }
 
@@ -452,7 +507,7 @@ public class KittyAppNegotiationTests
         }
         await terminal.DisposeAsync();
         Assert.AreEqual(1, presentation.Pops);
-        Assert.AreEqual(8, presentation.FlagsAfterPop);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, presentation.FlagsAfterPop);
         Assert.IsTrue(presentation.Trace.IndexOf("pop") < presentation.Trace.IndexOf("raw-exit"));
     }
 
@@ -476,7 +531,7 @@ public class KittyAppNegotiationTests
         await terminal.DisposeAsync();
         Assert.AreEqual(0, presentation.Pushes);
         Assert.AreEqual(0, presentation.Pops);
-        Assert.AreEqual(4, presentation.Host.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, presentation.Host.InputModes.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -549,7 +604,7 @@ public class KittyAppNegotiationTests
         private bool _initialized;
         public int Pushes { get; private set; }
         public int Pops { get; private set; }
-        public int FlagsAfterPop { get; private set; }
+        public KittyKeyboardFlags FlagsAfterPop { get; private set; }
         public int RawEntries { get; private set; }
         public List<string> Trace { get; } = [];
         public int Width => 80;

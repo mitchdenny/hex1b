@@ -68,12 +68,13 @@ public static class InputRouter
         WindowManagerRegistry? windowManagerRegistry = null,
         TerminalProgramStatusReporter? programStatus = null)
     {
-        state.ObserveKeyEvent(keyEvent);
+        if (state.HasTerminalKeyOwners || keyEvent.UnicodeKeyCode.HasValue)
+            state.ObserveKeyEvent(keyEvent);
         if (keyEvent.EventType == Hex1bKeyEventType.Release)
         {
             state.ReleaseKeyHold(keyEvent);
             // The terminal that received the press owns its release, wherever focus or capture is now.
-            if (await state.ReleaseTerminalKeyAsync(keyEvent, cancellationToken))
+            if (state.HasTerminalKeyOwners && await state.ReleaseTerminalKeyAsync(keyEvent, cancellationToken))
                 return InputResult.Handled;
             var captured = focusRing.CapturedNode;
             if (captured != null && await HandleUnboundInputAsync(captured, keyEvent, cancellationToken, state) == InputResult.Handled)
@@ -160,7 +161,7 @@ public static class InputRouter
         for (int i = path.Count - 1; i >= 0; i--)
         {
             var node = path[i];
-            var builder = node.BuildBindings();
+            var builder = node.BuildBindings(state.ReportsKeyReleases);
             var bindings = builder.Build();
             
             bindingSearchDebug.Add($"{node.GetType().Name}:{bindings.Count}");
@@ -229,11 +230,11 @@ public static class InputRouter
         return InputResult.NotHandled;
     }
 
-    private static Task<InputResult> HandleUnboundInputAsync(
+    private static ValueTask<InputResult> HandleUnboundInputAsync(
         Hex1bNode node, Hex1bEvent inputEvent, CancellationToken cancellationToken, InputRouterState? state = null)
         => node is Nodes.TerminalNode terminal
             ? terminal.HandleInputAsync(inputEvent, cancellationToken, state)
-            : Task.FromResult(node.HandleInput(inputEvent));
+            : ValueTask.FromResult(node.HandleInput(inputEvent));
 
     /// <summary>
     /// Routes a paste event through the node tree.
@@ -390,7 +391,7 @@ public static class InputRouter
         var actionContext = new InputBindingActionContext(focusRing, requestStop, cancellationToken, copyToClipboard: copyToClipboard, invalidate: invalidate, windowManagerRegistry: windowManagerRegistry, programStatus: programStatus, keyEvent: keyEvent);
         
         // Build bindings for this node and look up the key
-        var builder = node.BuildBindings();
+        var builder = node.BuildBindings(includeHeldBindings: false);
         var bindings = builder.Build();
         
         if (bindings.Count > 0)
@@ -528,7 +529,7 @@ public static class InputRouter
     {
         // Collect all global bindings from the entire tree
         var globalBindings = new List<InputBinding>();
-        CollectGlobalBindings(root, globalBindings);
+        CollectGlobalBindings(root, globalBindings, state.ReportsKeyReleases);
         
         if (globalBindings.Count == 0)
         {
@@ -599,7 +600,7 @@ public static class InputRouter
 
         // Collect all capture-override bindings from the entire tree
         var overrideBindings = new List<InputBinding>();
-        CollectCaptureOverrideBindings(root, overrideBindings);
+        CollectCaptureOverrideBindings(root, overrideBindings, state.ReportsKeyReleases);
         
         if (overrideBindings.Count == 0)
         {
@@ -636,9 +637,9 @@ public static class InputRouter
     /// <summary>
     /// Recursively collects all capture-override bindings from the node tree.
     /// </summary>
-    private static void CollectCaptureOverrideBindings(Hex1bNode node, List<InputBinding> bindings)
+    private static void CollectCaptureOverrideBindings(Hex1bNode node, List<InputBinding> bindings, bool includeHeldBindings)
     {
-        var builder = node.BuildBindings();
+        var builder = node.BuildBindings(includeHeldBindings);
         var nodeBindings = builder.Build();
         
         foreach (var binding in nodeBindings)
@@ -653,7 +654,7 @@ public static class InputRouter
         // Recurse into children
         foreach (var child in node.GetInputChildren())
         {
-            CollectCaptureOverrideBindings(child, bindings);
+            CollectCaptureOverrideBindings(child, bindings, includeHeldBindings);
         }
     }
     
@@ -715,9 +716,9 @@ public static class InputRouter
     /// Recursively collects all global bindings from the node tree.
     /// Throws on conflict for first key step.
     /// </summary>
-    private static void CollectGlobalBindings(Hex1bNode node, List<InputBinding> bindings)
+    private static void CollectGlobalBindings(Hex1bNode node, List<InputBinding> bindings, bool includeHeldBindings)
     {
-        var builder = node.BuildBindings();
+        var builder = node.BuildBindings(includeHeldBindings);
         var nodeBindings = builder.Build();
         
         foreach (var binding in nodeBindings)
@@ -749,7 +750,7 @@ public static class InputRouter
         // Recurse into children
         foreach (var child in node.GetInputChildren())
         {
-            CollectGlobalBindings(child, bindings);
+            CollectGlobalBindings(child, bindings, includeHeldBindings);
         }
     }
 }

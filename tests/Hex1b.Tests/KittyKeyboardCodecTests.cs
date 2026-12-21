@@ -118,11 +118,19 @@ public class KittyKeyboardCodecTests
     }
 
     [TestMethod]
-    [DataRow(0, 9, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\t")]
-    [DataRow(0, 13, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\r")]
-    [DataRow(0, 127, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\x7f")]
-    [DataRow(0, 127, Hex1bModifiers.Control, Hex1bKeyEventType.Press, "\b")]
-    [DataRow(0, 9, Hex1bModifiers.Shift, Hex1bKeyEventType.Press, "\x1b[Z")]
+    [DataRow(0, 9, "")]
+    [DataRow(0, 13, "")]
+    [DataRow(0, 127, "")]
+    [DataRow(32, 13, "x")]
+    [DataRow(64, 127, "")]
+    [DataRow(96, 9, "")]
+    public void Encode_WithoutKnownFlags_IgnoresRawRecoveryIdentity(int flags, int code, string text)
+    {
+        var input = new Hex1bKeyEvent(Hex1bKey.None, text, Hex1bModifiers.None) { UnicodeKeyCode = code };
+        Assert.AreEqual(text, TerminalInputEncoder.EncodeKey(input, Modes(flags)));
+    }
+
+    [TestMethod]
     [DataRow(1, 9, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\t")]
     [DataRow(1, 13, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\r")]
     [DataRow(1, 127, Hex1bModifiers.None, Hex1bKeyEventType.Press, "\x7f")]
@@ -488,6 +496,30 @@ public class KittyKeyboardCodecTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Tokenize_WithoutEnhancedInput_PreservesLegacyTokenTypes(bool withoutDcs)
+    {
+        const string wire = "\x1b[97:65;6:2;65u\x1b[1;5:2A\x1b[13;1:3~\x1b[>1u";
+        var tokens = withoutDcs ? AnsiTokenizer.TokenizeWithoutDcs(wire) : AnsiTokenizer.Tokenize(wire);
+
+        TestSeq.AreEqual<AnsiToken>([
+            RestoreCursorToken.Ansi,
+            new CursorMoveToken(CursorMoveDirection.Up, 1),
+            new SpecialKeyToken(13, 1),
+            new UnrecognizedSequenceToken("\x1b[>1u"),
+        ], tokens);
+    }
+
+    [TestMethod]
+    public void Tokenize_ParameterizedCsiU_RestoresCursorOnlyWithoutEnhancedInput()
+    {
+        TestSeq.IsType<RestoreCursorToken>(TestSeq.Single(AnsiTokenizer.Tokenize("\x1b[1u")));
+        Assert.AreEqual(new UnrecognizedSequenceToken("\x1b[1u"),
+            TestSeq.Single(AnsiTokenizer.TokenizeEnhancedInput("\x1b[1u")));
+    }
+
+    [TestMethod]
     public void Encode_InvalidScalarOrEvent_Throws()
     {
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TerminalInputEncoder.EncodeKey(
@@ -639,5 +671,5 @@ public class KittyKeyboardCodecTests
     }
 
     private static TerminalInputModes Modes(int flags, bool cursorMode = false)
-        => new(cursorMode, false, false, TerminalMouseTracking.None, TerminalMouseEncoding.Sgr, 80, 24, flags);
+        => new(cursorMode, false, false, TerminalMouseTracking.None, TerminalMouseEncoding.Sgr, 80, 24, (KittyKeyboardFlags)flags);
 }

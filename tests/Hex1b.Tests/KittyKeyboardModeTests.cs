@@ -10,6 +10,22 @@ namespace Hex1b.Tests;
 public class KittyKeyboardModeTests
 {
     [TestMethod]
+    [DataRow("\x1b[u")]
+    [DataRow("\x1b[1u")]
+    public async Task TerminalModes_LegacyCursorRestore_DoesNotChangeKeyboardModesOrReply(string restore)
+    {
+        var workload = new RecordingWorkload();
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[3;4H\x1b[s\x1b[1;1H" + restore));
+
+        using var snapshot = terminal.CreateSnapshot();
+        Assert.AreEqual(3, snapshot.CursorX);
+        Assert.AreEqual(2, snapshot.CursorY);
+        Assert.AreEqual(KittyKeyboardFlags.None, snapshot.KittyKeyboardFlags);
+        Assert.IsFalse(workload.Input.TryRead(out _));
+    }
+
+    [TestMethod]
     [DataRow("", "\x1b[?0u")]
     [DataRow("\x1b[=9u", "\x1b[?9u")]
     [DataRow("\x1b[=31u\x1b[=9;1u", "\x1b[?9u")]
@@ -69,13 +85,13 @@ public class KittyKeyboardModeTests
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=1u\x1b[>3u\x1b[=4;2u"));
-        Assert.AreEqual(7, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)7, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049h\x1b[>8u"));
-        Assert.AreEqual(8, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049l\x1b[<u"));
-        Assert.AreEqual(1, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[<u"));
-        Assert.AreEqual(0, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.None, terminal.InputModes.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -85,11 +101,11 @@ public class KittyKeyboardModeTests
         for (var i = 0; i < 130; i++)
             Assert.IsTrue(mode.Apply($"\x1b[>{i % 2 + 1}u", out _));
         Assert.IsFalse(mode.Apply("\x1b[=1;4u", out _));
-        Assert.AreEqual(2, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportEventTypes, mode.Flags);
         Assert.IsTrue(mode.Apply("\x1b[<127u", out _));
-        Assert.AreEqual(1, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes, mode.Flags);
         Assert.IsTrue(mode.Apply("\x1b[<u", out _));
-        Assert.AreEqual(0, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.None, mode.Flags);
     }
 
     [TestMethod]
@@ -131,13 +147,13 @@ public class KittyKeyboardModeTests
         using var alternateSnapshot = terminal.CreateSnapshot();
 
         terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[?{screenMode}l\x1b[<u"));
-        Assert.AreEqual(1, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[?{screenMode}h\x1b[<u"));
-        Assert.AreEqual(8, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[?{screenMode}l"));
-        Assert.AreEqual(1, terminal.InputModes.KittyKeyboardFlags);
-        Assert.AreEqual(3, mainSnapshot.KittyKeyboardFlags);
-        Assert.AreEqual(24, alternateSnapshot.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)3, mainSnapshot.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)24, alternateSnapshot.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -148,10 +164,10 @@ public class KittyKeyboardModeTests
         mode.Apply("\x1b[>3u", out _);
 
         mode.Reset();
-        Assert.AreEqual(0, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.None, mode.Flags);
         mode.Apply("\x1b[>8u", out _);
         mode.Apply("\x1b[<u", out _);
-        Assert.AreEqual(0, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.None, mode.Flags);
     }
 
     [TestMethod]
@@ -164,11 +180,11 @@ public class KittyKeyboardModeTests
         await using var fixture = SixelTestTerminal.Create();
         var ct = TestContext.Current.CancellationToken;
         await fixture.FeedAsync(Encoding.ASCII.GetBytes("\x1b[>1u\x1b[?1049h\x1b[>3u"), cancellationToken: ct);
-        await fixture.WaitForAsync(s => s.InAlternateScreen && s.KittyKeyboardFlags == 3, "flags before RIS", ct);
+        await fixture.WaitForAsync(s => s.InAlternateScreen && s.KittyKeyboardFlags == (KittyKeyboardFlags)3, "flags before RIS", ct);
         if (!resetFromAlternate)
         {
             await fixture.FeedAsync(Encoding.ASCII.GetBytes("\x1b[?1049l"), cancellationToken: ct);
-            await fixture.WaitForAsync(s => !s.InAlternateScreen && s.KittyKeyboardFlags == 1, "main flags before RIS", ct);
+            await fixture.WaitForAsync(s => !s.InAlternateScreen && s.KittyKeyboardFlags == KittyKeyboardFlags.DisambiguateEscapeCodes, "main flags before RIS", ct);
         }
 
         await fixture.FeedAsync(
@@ -178,16 +194,16 @@ public class KittyKeyboardModeTests
 
         await fixture.FeedAsync("X"u8.ToArray(), cancellationToken: ct);
         await fixture.WaitForAsync(
-            s => !s.InAlternateScreen && s.KittyKeyboardFlags == 0 && s.ContainsText("X"),
+            s => !s.InAlternateScreen && s.KittyKeyboardFlags == KittyKeyboardFlags.None && s.ContainsText("X"),
             "main flags after raw RIS",
             ct);
         using (var afterRis = fixture.Terminal.CreateSnapshot())
             Assert.IsFalse(afterRis.ContainsText("c"), "RIS final byte must not print");
 
         await fixture.FeedAsync(Encoding.ASCII.GetBytes("\x1b[?1049h"), cancellationToken: ct);
-        await fixture.WaitForAsync(s => s.InAlternateScreen && s.KittyKeyboardFlags == 0, "alternate flags after RIS", ct);
+        await fixture.WaitForAsync(s => s.InAlternateScreen && s.KittyKeyboardFlags == KittyKeyboardFlags.None, "alternate flags after RIS", ct);
         await fixture.FeedAsync(Encoding.ASCII.GetBytes("\x1b[>8u\x1b[<u\x1b[?1049l"), cancellationToken: ct);
-        await fixture.WaitForAsync(s => !s.InAlternateScreen && s.KittyKeyboardFlags == 0, "main flags after alternate pop", ct);
+        await fixture.WaitForAsync(s => !s.InAlternateScreen && s.KittyKeyboardFlags == KittyKeyboardFlags.None, "main flags after alternate pop", ct);
     }
 
     [TestMethod]
@@ -196,7 +212,7 @@ public class KittyKeyboardModeTests
         await using var fixture = SixelTestTerminal.Create();
         var ct = TestContext.Current.CancellationToken;
         await fixture.FeedAsync(Encoding.ASCII.GetBytes("\x1b[>1u"), cancellationToken: ct);
-        await fixture.WaitForAsync(s => s.KittyKeyboardFlags == 1, "workload enabled disambiguation", ct);
+        await fixture.WaitForAsync(s => s.KittyKeyboardFlags == KittyKeyboardFlags.DisambiguateEscapeCodes, "workload enabled disambiguation", ct);
 
         await fixture.Terminal.SendEventAsync(new Hex1bKeyEvent(Hex1bKey.C, "", Hex1bModifiers.Control), ct);
 
@@ -210,14 +226,14 @@ public class KittyKeyboardModeTests
         using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[>65u\x1b[?1049h\x1b[>96u"));
         using var alternate = terminal.CreateSnapshot();
-        Assert.AreEqual(96, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)96, terminal.InputModes.KittyKeyboardFlags);
 
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049l"));
         using var main = terminal.CreateSnapshot();
 
-        Assert.AreEqual(65, terminal.InputModes.KittyKeyboardFlags);
-        Assert.AreEqual(96, alternate.KittyKeyboardFlags);
-        Assert.AreEqual(65, main.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)65, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)96, alternate.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes | (KittyKeyboardFlags)64, main.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -228,7 +244,7 @@ public class KittyKeyboardModeTests
         await using var fixture = SixelTestTerminal.Create();
         var ct = TestContext.Current.CancellationToken;
         await fixture.FeedAsync(Encoding.ASCII.GetBytes(push), cancellationToken: ct);
-        await fixture.WaitForAsync(s => s.KittyKeyboardFlags != 0, "workload pushed flags", ct);
+        await fixture.WaitForAsync(s => s.KittyKeyboardFlags != KittyKeyboardFlags.None, "workload pushed flags", ct);
 
         await fixture.Terminal.SendEventAsync(new Hex1bKeyEvent(Hex1bKey.C, "", Hex1bModifiers.Control), ct);
 
@@ -241,9 +257,9 @@ public class KittyKeyboardModeTests
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[>1u\x1b[?1049h\x1b[>8u\x1b[!p"));
-        Assert.AreEqual(8, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049l\x1b[!p"));
-        Assert.AreEqual(1, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual(KittyKeyboardFlags.DisambiguateEscapeCodes, terminal.InputModes.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -263,9 +279,9 @@ public class KittyKeyboardModeTests
 
         Assert.IsFalse(mode.Apply(command, out var query));
         Assert.IsFalse(query);
-        Assert.AreEqual(9, mode.Flags);
+        Assert.AreEqual((KittyKeyboardFlags)9, mode.Flags);
         mode.Apply("\x1b[<u", out _);
-        Assert.AreEqual(0, mode.Flags);
+        Assert.AreEqual(KittyKeyboardFlags.None, mode.Flags);
     }
 
     [TestMethod]
@@ -274,7 +290,7 @@ public class KittyKeyboardModeTests
         var workload = new RecordingWorkload { HandlesProtocolQueries = true };
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[>3u\x1b[?u"));
-        Assert.AreEqual(3, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)3, terminal.InputModes.KittyKeyboardFlags);
         Assert.IsFalse(workload.Input.TryRead(out _));
     }
 

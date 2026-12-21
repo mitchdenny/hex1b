@@ -307,21 +307,43 @@ public sealed class TerminalNode : Hex1bNode
     /// <inheritdoc />
     public override InputResult HandleInput(Hex1bEvent inputEvent)
     {
+        var handle = _handle;
         var result = HandleInputCore(inputEvent, out var forward);
         if (forward)
-            _ = ForwardAsync(_handle!, inputEvent, null, CancellationToken.None);
+            _ = IsLegacyPress(inputEvent, handle!, null)
+                ? handle!.SendEventAsync(inputEvent)
+                : ForwardAsync(handle!, inputEvent, null, CancellationToken.None);
         return result;
     }
 
-    internal async Task<InputResult> HandleInputAsync(
+    internal async ValueTask<InputResult> HandleInputAsync(
         Hex1bEvent inputEvent, CancellationToken cancellationToken, InputRouterState? routerState = null)
     {
         var handle = _handle;
         var result = HandleInputCore(inputEvent, out var forward);
-        if (forward)
+        if (!forward)
+            return result;
+
+        if (IsLegacyPress(inputEvent, handle!, routerState))
+        {
+            // Legacy forwarding never waited for the child and has no release to pair.
+            _ = handle!.SendEventAsync(inputEvent);
+        }
+        else
+        {
+            if (inputEvent is Hex1bKeyEvent key && routerState is { HasTerminalKeyOwners: false })
+                routerState.ObserveKeyEvent(key);
             await ForwardAsync(handle!, inputEvent, routerState, cancellationToken);
+        }
         return result;
     }
+
+    private static bool IsLegacyPress(Hex1bEvent inputEvent, TerminalWidgetHandle handle, InputRouterState? routerState)
+        => inputEvent is Hex1bKeyEvent
+        {
+            EventType: Hex1bKeyEventType.Press, UnicodeKeyCode: null,
+            ShiftedKeyCode: null, BaseLayoutKeyCode: null
+        } && routerState?.ReportsKeyReleases != true && handle.ChildUsesLegacyKeyboard;
 
     private static Task ForwardAsync(
         TerminalWidgetHandle handle, Hex1bEvent inputEvent, InputRouterState? routerState, CancellationToken cancellationToken)

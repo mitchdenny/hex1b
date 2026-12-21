@@ -208,6 +208,7 @@ public class Hex1bTerminalQueryOwnershipTests
     [DataRow(Csi18Query, "\x1b[8;24;80t", true)]
     [DataRow(Csi16Query, "\x1b[6;20;10t", true)]
     [DataRow(Csi14Query, "\x1b[4;480;800t", true)]
+    [DataRow("\x1b[>3u\x1b[?u", "\x1b[?3u", true)]
     [DataRow("\x1b]7501;?\x07", "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\", true)]
     [DataRow("\x1b]7501;?\x1b\\", "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\", true)]
     [DataRow("\x1b[5n", "\x1b[0n", false)]

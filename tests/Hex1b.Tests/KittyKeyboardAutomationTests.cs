@@ -1,37 +1,43 @@
 using System.Text;
+using System.Text.Json;
 using Hex1b.Automation;
 using Hex1b.Input;
 using Hex1b.Tokens;
+using static Hex1b.Input.KittyKeyboardFlags;
 
 namespace Hex1b.Tests;
 
 [TestClass]
 public class KittyKeyboardAutomationTests
 {
+    private const KittyKeyboardFlags Reserved32 = (KittyKeyboardFlags)32;
+    private const KittyKeyboardFlags Reserved64 = (KittyKeyboardFlags)64;
+    private const KittyKeyboardFlags ReportAllEvents = ReportAllKeysAsEscapeCodes | ReportEventTypes;
+
     // Independent wire expectations from the public Kitty specification. No encoder oracle.
     // Reference intents: Ghostty key_encode.zig (events, alternates, associated text),
     // Windows Terminal kittyKeyboardProtocol.cpp (repeat and US base identity),
     // crossterm parse.rs and Neovim tui_spec.lua (event types, modifiers, Escape, keypad).
     [TestMethod]
-    [DataRow(0, Hex1bKeyEventType.Press, "x")]
-    [DataRow(0, Hex1bKeyEventType.Repeat, "x")]
-    [DataRow(0, Hex1bKeyEventType.Release, "")]
-    [DataRow(1, Hex1bKeyEventType.Repeat, "x")]
-    [DataRow(1, Hex1bKeyEventType.Release, "")]
-    [DataRow(3, Hex1bKeyEventType.Press, "x")]
-    [DataRow(3, Hex1bKeyEventType.Repeat, "x")]
-    [DataRow(3, Hex1bKeyEventType.Release, "\x1b[120;1:3u")]
-    [DataRow(8, Hex1bKeyEventType.Repeat, "\x1b[120u")]
-    [DataRow(8, Hex1bKeyEventType.Release, "")]
-    [DataRow(11, Hex1bKeyEventType.Press, "\x1b[120u")]
-    [DataRow(11, Hex1bKeyEventType.Repeat, "\x1b[120;1:2u")]
-    [DataRow(11, Hex1bKeyEventType.Release, "\x1b[120;1:3u")]
+    [DataRow(None, Hex1bKeyEventType.Press, "x")]
+    [DataRow(None, Hex1bKeyEventType.Repeat, "x")]
+    [DataRow(None, Hex1bKeyEventType.Release, "")]
+    [DataRow(DisambiguateEscapeCodes, Hex1bKeyEventType.Repeat, "x")]
+    [DataRow(DisambiguateEscapeCodes, Hex1bKeyEventType.Release, "")]
+    [DataRow(DisambiguateEscapeCodes | ReportEventTypes, Hex1bKeyEventType.Press, "x")]
+    [DataRow(DisambiguateEscapeCodes | ReportEventTypes, Hex1bKeyEventType.Repeat, "x")]
+    [DataRow(DisambiguateEscapeCodes | ReportEventTypes, Hex1bKeyEventType.Release, "\x1b[120;1:3u")]
+    [DataRow(ReportAllKeysAsEscapeCodes, Hex1bKeyEventType.Repeat, "\x1b[120u")]
+    [DataRow(ReportAllKeysAsEscapeCodes, Hex1bKeyEventType.Release, "")]
+    [DataRow(DisambiguateEscapeCodes | ReportAllEvents, Hex1bKeyEventType.Press, "\x1b[120u")]
+    [DataRow(DisambiguateEscapeCodes | ReportAllEvents, Hex1bKeyEventType.Repeat, "\x1b[120;1:2u")]
+    [DataRow(DisambiguateEscapeCodes | ReportAllEvents, Hex1bKeyEventType.Release, "\x1b[120;1:3u")]
     public async Task KeyEvent_BothAutomationPaths_RespectEventFlags(
-        int flags, Hex1bKeyEventType type, string expected)
+        KittyKeyboardFlags flags, Hex1bKeyEventType type, string expected)
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={flags}u"));
+        SetFlags(terminal, flags);
         var input = new Hex1bKeyEvent(Hex1bKey.X, "x", Hex1bModifiers.None) { EventType = type };
         var automator = new Hex1bTerminalAutomator(terminal, TimeSpan.FromSeconds(5));
 
@@ -55,13 +61,13 @@ public class KittyKeyboardAutomationTests
         var input = new Hex1bKeyEvent(key, "", Hex1bModifiers.None) { EventType = Hex1bKeyEventType.Release };
         var sequence = new Hex1bTerminalInputSequenceBuilder().Key(key).Key(input).Build();
 
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=3u"));
+        SetFlags(terminal, DisambiguateEscapeCodes | ReportEventTypes);
         using (await sequence.ApplyAsync(terminal, TestContext.Current.CancellationToken))
             workload.AssertAndClear(legacy);
         await automator.KeyAsync(input, TestContext.Current.CancellationToken);
         workload.AssertAndClear("");
 
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=11u"));
+        SetFlags(terminal, DisambiguateEscapeCodes | ReportAllEvents);
         using (await new Hex1bTerminalInputSequenceBuilder().Key(input).Build()
             .ApplyAsync(terminal, TestContext.Current.CancellationToken))
             workload.AssertAndClear(release);
@@ -78,7 +84,7 @@ public class KittyKeyboardAutomationTests
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=31u"));
+        SetFlags(terminal, All);
         var input = new Hex1bKeyEvent(Hex1bKey.None, "\u039b\u0301",
             Hex1bModifiers.Shift | Hex1bModifiers.Control | Hex1bModifiers.Alt |
             Hex1bModifiers.CapsLock | Hex1bModifiers.NumLock)
@@ -96,6 +102,8 @@ public class KittyKeyboardAutomationTests
         var automator = new Hex1bTerminalAutomator(terminal, TimeSpan.FromSeconds(5));
         await automator.Super().Meta().Hyper().Super().KeyAsync(input, TestContext.Current.CancellationToken);
         workload.AssertAndClear(expected);
+        Assert.AreEqual($"Key({type}, Ctrl+Alt+Shift+Super+Hyper+Meta+CapsLock+NumLock+None)",
+            TestSeq.Single(automator.CompletedSteps).Description);
         await automator.KeyAsync(Hex1bKey.B, TestContext.Current.CancellationToken);
         workload.AssertAndClear("\x1b[98;;98u");
         Assert.AreEqual(Hex1bModifiers.Shift | Hex1bModifiers.Control | Hex1bModifiers.Alt |
@@ -135,13 +143,71 @@ public class KittyKeyboardAutomationTests
     }
 
     [TestMethod]
+    public async Task SyntheticInput_AppWorkload_OnlyInfersShiftedIdentityWithAlternateReporting()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+        var ct = TestContext.Current.CancellationToken;
+        const Hex1bModifiers shortcut = Hex1bModifiers.Control | Hex1bModifiers.Alt | Hex1bModifiers.Shift;
+        var key = new Hex1bKeyEvent(Hex1bKey.A, "", shortcut);
+        var typed = new Hex1bKeyEvent(Hex1bKey.D1, "!", Hex1bModifiers.Shift);
+        var sequence = new Hex1bTerminalInputSequenceBuilder().Ctrl().Alt().Shift().Key(Hex1bKey.A)
+            .Type("!").Key(key).Build();
+        var automator = new Hex1bTerminalAutomator(terminal, TimeSpan.FromSeconds(5));
+
+        foreach (var flags in new[] { None, ReportAlternateKeys, ReportAllKeysAsEscapeCodes, Reserved32, None })
+        {
+            SetFlags(terminal, flags);
+            using var snapshot = await sequence.ApplyAsync(terminal, ct);
+            var enhanced = flags == ReportAlternateKeys;
+            Assert.IsTrue(workload.InputEvents.TryRead(out var receivedKey));
+            Assert.AreEqual(enhanced ? key with { ShiftedKeyCode = 'A' } : key, receivedKey);
+            Assert.IsTrue(workload.InputEvents.TryRead(out var receivedText));
+            Assert.AreEqual(enhanced ? typed with { ShiftedKeyCode = '!' } : typed, receivedText);
+            Assert.IsTrue(workload.InputEvents.TryRead(out var explicitKey));
+            Assert.AreEqual(key, explicitKey);
+            Assert.IsFalse(workload.InputEvents.TryRead(out _));
+        }
+
+        await automator.Ctrl().Alt().Shift().KeyAsync(Hex1bKey.A, ct);
+        await automator.TypeAsync("!", ct);
+        Assert.IsTrue(workload.InputEvents.TryRead(out var automatedKey));
+        Assert.AreEqual(key, automatedKey);
+        Assert.IsTrue(workload.InputEvents.TryRead(out var automatedText));
+        Assert.AreEqual(typed, automatedText);
+        Assert.IsFalse(workload.InputEvents.TryRead(out _));
+        TestSeq.AreEqual(new[] { "Key(Ctrl+Alt+Shift+A)", "Type(\"!\")" },
+            automator.CompletedSteps.Select(step => step.Description));
+    }
+
+    [TestMethod]
+    public void KeyInputStep_LegacyOutputStaysStableAndExplicitMetadataRoundTrips()
+    {
+        var step = TestSeq.IsType<KeyInputStep>(TestSeq.Single(new Hex1bTerminalInputSequenceBuilder()
+            .Shift().Key(Hex1bKey.A).Build().Steps));
+        Assert.AreEqual(new KeyInputStep(Hex1bKey.A, "A", Hex1bModifiers.Shift), step);
+        Assert.AreEqual("KeyInputStep { Key = A, Text = A, Modifiers = Shift }", step.ToString());
+        using var legacyJson = JsonDocument.Parse(JsonSerializer.Serialize(step));
+        TestSeq.AreEqual(new[] { "Key", "Text", "Modifiers" },
+            legacyJson.RootElement.EnumerateObject().Select(property => property.Name));
+
+        var explicitStep = step with
+        {
+            EventType = Hex1bKeyEventType.Repeat, UnicodeKeyCode = 97, ShiftedKeyCode = 65, BaseLayoutKeyCode = 113
+        };
+        Assert.AreNotEqual(step, explicitStep);
+        StringAssert.Contains(explicitStep.ToString(), "ShiftedKeyCode = 65");
+        Assert.AreEqual(explicitStep, JsonSerializer.Deserialize<KeyInputStep>(JsonSerializer.Serialize(explicitStep)));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Key_ExtendedModifierPrefixes_CombineWithExplicitModifiersAndReset(bool explicitModifiers)
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=1u"));
+        SetFlags(terminal, DisambiguateEscapeCodes);
         var builder = new Hex1bTerminalInputSequenceBuilder().Hyper().Super().Meta().Hyper().Ctrl();
         if (explicitModifiers)
             builder.Key(Hex1bKey.D1, Hex1bModifiers.Control);
@@ -166,7 +232,7 @@ public class KittyKeyboardAutomationTests
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=1u"));
+        SetFlags(terminal, DisambiguateEscapeCodes);
         var release = new Hex1bKeyEvent(Hex1bKey.X, "x", Hex1bModifiers.None)
         {
             EventType = Hex1bKeyEventType.Release
@@ -182,21 +248,22 @@ public class KittyKeyboardAutomationTests
     }
 
     [TestMethod]
-    [DataRow(0, "aA!:\u00e9\U0001f642")]
-    [DataRow(1, "aA!:\u00e9\U0001f642")]
-    [DataRow(2, "aA!:\u00e9\U0001f642")]
-    [DataRow(4, "aA!:\u00e9\U0001f642")]
-    [DataRow(5, "aA!:\u00e9\U0001f642")]
-    [DataRow(8, "\x1b[97u\x1b[97;2u\x1b[49;2u\x1b[59;2u\x1b[0u\x1b[0u")]
-    [DataRow(12, "\x1b[97u\x1b[97:65;2u\x1b[49:33;2u\x1b[59:58;2u\x1b[0u\x1b[0u")]
-    [DataRow(16, "aA!:\u00e9\U0001f642")]
-    [DataRow(24, "\x1b[97;;97u\x1b[97;2;65u\x1b[49;2;33u\x1b[59;2;58u\x1b[0;;233u\x1b[0;;128578u")]
-    [DataRow(31, "\x1b[97;;97u\x1b[97:65;2;65u\x1b[49:33;2;33u\x1b[59:58;2;58u\x1b[0;;233u\x1b[0;;128578u")]
-    public async Task Type_BothAutomationPaths_UseKnownUSIdentitiesButNotInventedUnicodeKeys(int flags, string expected)
+    [DataRow(None, "aA!:\u00e9\U0001f642")]
+    [DataRow(DisambiguateEscapeCodes, "aA!:\u00e9\U0001f642")]
+    [DataRow(ReportEventTypes, "aA!:\u00e9\U0001f642")]
+    [DataRow(ReportAlternateKeys, "aA!:\u00e9\U0001f642")]
+    [DataRow(DisambiguateEscapeCodes | ReportAlternateKeys, "aA!:\u00e9\U0001f642")]
+    [DataRow(ReportAllKeysAsEscapeCodes, "\x1b[97u\x1b[97;2u\x1b[49;2u\x1b[59;2u\x1b[0u\x1b[0u")]
+    [DataRow(ReportAllKeysAsEscapeCodes | ReportAlternateKeys, "\x1b[97u\x1b[97:65;2u\x1b[49:33;2u\x1b[59:58;2u\x1b[0u\x1b[0u")]
+    [DataRow(ReportAssociatedText, "aA!:\u00e9\U0001f642")]
+    [DataRow(ReportAllKeysAsEscapeCodes | ReportAssociatedText, "\x1b[97;;97u\x1b[97;2;65u\x1b[49;2;33u\x1b[59;2;58u\x1b[0;;233u\x1b[0;;128578u")]
+    [DataRow(All, "\x1b[97;;97u\x1b[97:65;2;65u\x1b[49:33;2;33u\x1b[59:58;2;58u\x1b[0;;233u\x1b[0;;128578u")]
+    public async Task Type_BothAutomationPaths_UseKnownUSIdentitiesButNotInventedUnicodeKeys(
+        KittyKeyboardFlags flags, string expected)
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={flags}u"));
+        SetFlags(terminal, flags);
         const string text = "aA!:\u00e9\U0001f642";
         using (await new Hex1bTerminalInputSequenceBuilder().Type(text).Build()
             .ApplyAsync(terminal, TestContext.Current.CancellationToken))
@@ -215,7 +282,7 @@ public class KittyKeyboardAutomationTests
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=5u"));
+        SetFlags(terminal, DisambiguateEscapeCodes | ReportAlternateKeys);
         using (await new Hex1bTerminalInputSequenceBuilder().Shift().Ctrl().Key(key).Build()
             .ApplyAsync(terminal, TestContext.Current.CancellationToken))
             workload.AssertAndClear(expected);
@@ -234,7 +301,7 @@ public class KittyKeyboardAutomationTests
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=31u"));
+        SetFlags(terminal, All);
         var input = new Hex1bKeyEvent(Hex1bKey.None, "\u03a9", Hex1bModifiers.Shift)
         {
             UnicodeKeyCode = 969,
@@ -267,11 +334,11 @@ public class KittyKeyboardAutomationTests
 
         foreach (var (flags, enhanced) in new[]
         {
-            (0, false), (31, true), (32, false), (63, true),
-            (64, false), (95, true), (0, false)
+            (None, false), (All, true), (Reserved32, false), (All | Reserved32, true),
+            (Reserved64, false), (All | Reserved64, true), (None, false)
         })
         {
-            terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={flags}u"));
+            SetFlags(terminal, flags);
             using (await sequence.ApplyAsync(terminal, TestContext.Current.CancellationToken))
                 workload.AssertAndClear(enhanced
                     ? "\x1b[99;5u\x1b[27;1:3u\x1b[57400;;49u\x1b[49:33;2;33u"
@@ -315,11 +382,15 @@ public class KittyKeyboardAutomationTests
             $"\x1b[{first};5:3u\x1b[{second};1:3u";
         foreach (var (flags, expected) in new[]
         {
-            (0, ""), (1, ""), (2, ""), (3, ""), (8, reportAll), (10, allEvents), (11, allEvents),
-            (31, allEvents), (32, ""), (40, reportAll), (63, allEvents), (9, reportAll), (0, "")
+            (None, ""), (DisambiguateEscapeCodes, ""), (ReportEventTypes, ""),
+            (DisambiguateEscapeCodes | ReportEventTypes, ""),
+            (ReportAllKeysAsEscapeCodes, reportAll), (ReportAllEvents, allEvents),
+            (DisambiguateEscapeCodes | ReportAllEvents, allEvents), (All, allEvents), (Reserved32, ""),
+            (Reserved32 | ReportAllKeysAsEscapeCodes, reportAll), (All | Reserved32, allEvents),
+            (DisambiguateEscapeCodes | ReportAllKeysAsEscapeCodes, reportAll), (None, "")
         })
         {
-            terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={flags}u"));
+            SetFlags(terminal, flags);
             using (await sequence.ApplyAsync(terminal, TestContext.Current.CancellationToken))
                 workload.AssertAndClear(expected);
             foreach (var input in events)
@@ -340,7 +411,7 @@ public class KittyKeyboardAutomationTests
     {
         var workload = new RecordingWorkload();
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[=10u"));
+        SetFlags(terminal, ReportAllEvents);
         var automator = new Hex1bTerminalAutomator(terminal, TimeSpan.FromSeconds(5));
         foreach (var code in new[] { left, right })
         {
@@ -364,6 +435,9 @@ public class KittyKeyboardAutomationTests
             workload.AssertAndClear(expected);
         }
     }
+
+    private static void SetFlags(Hex1bTerminal terminal, KittyKeyboardFlags flags)
+        => terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={(int)flags}u"));
 
     private sealed class RecordingWorkload : IHex1bTerminalWorkloadAdapter
     {
