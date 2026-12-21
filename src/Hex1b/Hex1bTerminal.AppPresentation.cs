@@ -39,7 +39,7 @@ public sealed partial class Hex1bTerminal
             await _presentation!.WriteOutputAsync(data, ct);
             if (popsKeyboard && data.Span.IndexOf("\x1b[?1049l"u8) >= 0)
                 _appHostEnteredAlternateScreen = false;
-            if (queryEpoch != 0 && data.Span.IndexOf(Hex1bAppWorkloadAdapter.KittyKeyboardPushBytes) >= 0)
+            if (queryEpoch != 0)
             {
                 // Record ownership only after the presentation accepted the push.
                 _appHostKeyboardPushed = true;

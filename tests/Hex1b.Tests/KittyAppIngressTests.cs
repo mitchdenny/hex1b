@@ -68,6 +68,27 @@ public partial class PresentationRawInputTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task InputEvents_TryPeek_DoesNotConsumeKeysOrExposeSourceTransitions(bool supported)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = supported });
+        var reader = workload.InputEvents;
+        workload.EnterTuiMode();
+        DeliverQueuedOutput(workload);
+        if (supported)
+            await workload.WriteInputAsync("\x1b[?31u"u8.ToArray());
+        var key = new Hex1bKeyEvent(Hex1bKey.A, 'a', Hex1bModifiers.None);
+        Assert.IsTrue(workload.TryWriteInputEvent(key));
+        Assert.IsTrue(reader.CanPeek);
+        Assert.IsTrue(reader.TryPeek(out var peeked));
+        Assert.AreSame(key, peeked);
+        Assert.IsTrue(reader.TryRead(out var read));
+        Assert.AreSame(peeked, read);
+        Assert.IsFalse(reader.TryPeek(out _));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task KittyIngress_ReleaseReachesCustomRoutingWithoutExecutingBindings(bool raw)
     {
         await using var presentation = new QueuedPresentation();

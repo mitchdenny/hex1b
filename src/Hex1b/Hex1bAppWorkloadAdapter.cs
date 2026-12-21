@@ -70,7 +70,6 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     private const KittyKeyboardFlags ReleaseReportingFlags =
         KittyKeyboardFlags.ReportEventTypes | KittyKeyboardFlags.ReportAllKeysAsEscapeCodes;
     private static readonly string KittyKeyboardPush = FormattableString.Invariant($"\x1b[>{(int)KittyKeyboardFlags.All}u");
-    internal static readonly byte[] KittyKeyboardPushBytes = Encoding.ASCII.GetBytes(KittyKeyboardPush);
     private readonly object _sourceReportingLock = new();
     private bool? _inputSourceReportsKeyReleases;
     private Action<bool?>? _sourceReportingHandler;
@@ -148,22 +147,41 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     private sealed class SourceReportingReader(Hex1bAppWorkloadAdapter owner) : ChannelReader<Hex1bEvent>
     {
         public override Task Completion => owner._inputChannel.Reader.Completion;
+        public override bool CanPeek => owner._inputChannel.Reader.CanPeek;
         public override ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default)
             => owner._inputChannel.Reader.WaitToReadAsync(cancellationToken);
+
+        public override bool TryPeek([MaybeNullWhen(false)] out Hex1bEvent item)
+        {
+            while (owner._inputChannel.Reader.TryPeek(out item))
+            {
+                if (item is not SourceReportingChange change)
+                    return true;
+                if (owner._inputChannel.Reader.TryRead(out _))
+                    Apply(change);
+            }
+            return false;
+        }
+
         public override bool TryRead([MaybeNullWhen(false)] out Hex1bEvent item)
         {
             while (owner._inputChannel.Reader.TryRead(out item))
             {
                 if (item is not SourceReportingChange change)
                     return true;
-                lock (owner._sourceReportingLock)
-                {
-                    owner._inputSourceReportsKeyReleases = change.ReportsReleases;
-                    owner._sourceReportingHandler?.Invoke(change.ReportsReleases);
-                }
+                Apply(change);
             }
             item = null;
             return false;
+        }
+
+        private void Apply(SourceReportingChange change)
+        {
+            lock (owner._sourceReportingLock)
+            {
+                owner._inputSourceReportsKeyReleases = change.ReportsReleases;
+                owner._sourceReportingHandler?.Invoke(change.ReportsReleases);
+            }
         }
     }
 
