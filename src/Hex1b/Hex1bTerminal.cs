@@ -945,6 +945,20 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     {
         try
         {
+            // Raw-mode entry may probe the same input stream; a concurrent read can take the
+            // bytes a probe poll already reported and leave the other reader blocked for good.
+            if (_rawModeEntryTask is { } rawModeEntry)
+            {
+                try
+                {
+                    await rawModeEntry.WaitAsync(ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    // Raw-mode failures surface through RunAsync; reading may still proceed.
+                }
+            }
+
             while (!ct.IsCancellationRequested && _presentation != null)
             {
                 PresentationInputReadAwaiter read;

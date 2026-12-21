@@ -613,6 +613,26 @@ public class KittyAppNegotiationTests
         Assert.AreEqual(1, presentation.Pops);
     }
 
+    [TestMethod]
+    public async Task Start_DelayedRawMode_DoesNotReadInputUntilEntryCompletes()
+    {
+        // Raw-mode entry may probe the input stream itself; a concurrent pump read could
+        // consume the probe's reply and then block forever once input stops.
+        await using var presentation = new KeyboardHost(supported: false) { DelayStartup = true };
+        using var workload = new Hex1bAppWorkloadAdapter(presentation);
+        await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
+        {
+            PresentationAdapter = presentation, WorkloadAdapter = workload
+        });
+        await presentation.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        presentation.EnqueueInput("x"u8.ToArray());
+        await Task.Delay(100);
+        Assert.AreEqual(0, presentation.Reads);
+        presentation.Ready.TrySetResult();
+        var evt = await workload.InputEvents.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("x", TestSeq.IsType<Hex1bKeyEvent>(evt).Text);
+    }
+
     private sealed class KeyboardHost(bool supported) : IHex1bTerminalPresentationAdapter
     {
         public Hex1bTerminal Host { get; } = Hex1bTerminal.CreateBuilder()
@@ -702,8 +722,12 @@ public class KittyAppNegotiationTests
             Trace.Add("raw-exit");
             return ValueTask.CompletedTask;
         }
+        public int Reads { get; private set; }
         public ValueTask<ReadOnlyMemory<byte>> ReadInputAsync(CancellationToken ct = default)
-            => _input.Reader.ReadAsync(ct);
+        {
+            Reads++;
+            return _input.Reader.ReadAsync(ct);
+        }
         public ValueTask FlushAsync(CancellationToken ct = default)
         {
             if (_broken)
