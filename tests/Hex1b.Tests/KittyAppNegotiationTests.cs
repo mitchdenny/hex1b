@@ -454,6 +454,36 @@ public class KittyAppNegotiationTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task RunAsync_NormalExit_RepeatedRuns_AlwaysPresentFinalOutput(bool dispose)
+    {
+        // The drain previously returned while a pending output read already held the final
+        // items, so RunAsync could finish before the push and pop reached the presentation.
+        for (var i = 0; i < 100; i++)
+        {
+            await using var presentation = new KeyboardHost(supported: true);
+            using var workload = new Hex1bAppWorkloadAdapter(presentation);
+            await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
+            {
+                PresentationAdapter = presentation, WorkloadAdapter = workload,
+                RunCallback = _ =>
+                {
+                    workload.EnterTuiMode();
+                    workload.ExitTuiMode();
+                    if (dispose)
+                        workload.Dispose();
+                    return Task.FromResult(0);
+                }
+            });
+            Assert.AreEqual(0, await terminal.RunAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(1, presentation.Pushes, $"iteration {i}");
+            Assert.AreEqual(1, presentation.Pops, $"iteration {i}");
+            Assert.IsTrue(presentation.Trace.IndexOf("alt-exit") < presentation.Trace.IndexOf("raw-exit"), $"iteration {i}");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task Dispose_AfterSuccessfulPush_RestoresPreexistingStacks(bool synchronous)
     {
         await using var presentation = new KeyboardHost(supported: true);

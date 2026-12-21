@@ -76,6 +76,15 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     private bool _dimensionsInitialized;
     private int _outputQueueDepth; // Manual tracking since unbounded channels don't support Count
     private readonly int _maxQueuedOutputItems;
+    // Counts ReadOutputItemAsync dequeues, claimed before TryRead so a drain observer
+    // never sees an item that has left the channel but not yet reached its reader.
+    private int _asyncOutputReadClaims;
+
+    internal int AsyncOutputReadClaims => Volatile.Read(ref _asyncOutputReadClaims);
+
+    internal bool HasQueuedOutput => _outputChannel.Reader.CanCount
+        ? _outputChannel.Reader.Count > 0
+        : Volatile.Read(ref _outputQueueDepth) > 0;
 
     internal void SetInputSourceReportingHandler(Action<bool?>? handler)
     {
@@ -714,12 +723,14 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
         {
             if (await _outputChannel.Reader.WaitToReadAsync(ct))
             {
+                Interlocked.Increment(ref _asyncOutputReadClaims);
                 if (_outputChannel.Reader.TryRead(out var item))
                 {
                     Interlocked.Decrement(ref _outputQueueDepth);
                     OnOutputDequeued(item);
                     return item;
                 }
+                Interlocked.Decrement(ref _asyncOutputReadClaims);
             }
         }
         catch (OperationCanceledException)

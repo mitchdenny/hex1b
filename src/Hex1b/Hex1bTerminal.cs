@@ -804,7 +804,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             Task readPending;
             lock (_outputReadLock)
             {
-                if (_pendingOutputRead is { IsCompleted: false })
+                if (_pendingOutputRead is { IsCompleted: false } && !HasUnreceivedAppOutput())
                     return;
                 _outputReadPendingSignal ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 readPending = _outputReadPendingSignal.Task;
@@ -815,6 +815,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
         await outputProcessingTask.WaitAsync(ct);
     }
+
+    private int _appOutputReadsReceived;
+
+    // A pending channel read may already hold an item whose continuation has not run;
+    // the pump is only idle once it has received every item the adapter handed out.
+    private bool HasUnreceivedAppOutput()
+        => _workload is Hex1bAppWorkloadAdapter app &&
+           (app.HasQueuedOutput || app.AsyncOutputReadClaims != Volatile.Read(ref _appOutputReadsReceived));
 
     private async ValueTask<T> AwaitOutputReadAsync<T>(ValueTask<T> read)
     {
@@ -1598,6 +1606,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 else if (_workload is IHex1bTerminalTokenWorkloadAdapter tokenWorkload)
                 {
                     var item = await AwaitOutputReadAsync(tokenWorkload.ReadOutputItemAsync(ct));
+                    if (_workload is Hex1bAppWorkloadAdapter appOutput)
+                        Volatile.Write(ref _appOutputReadsReceived, appOutput.AsyncOutputReadClaims);
                     data = item.Bytes;
                     preTokenizedTokens = item.Tokens;
                     pooledItemBuffer = item.PooledBuffer;
