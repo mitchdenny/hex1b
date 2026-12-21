@@ -492,7 +492,6 @@ src/site/dist/
 src/content/.vitepress/cache/
 
 # Intermediate native binaries for PTY interop
-src/Hex1b/Terminal/runtimes/linux-x64/native/*.so
 src/Hex1b/native/*.o
 
 # Doc-tester local packages and workspace
@@ -525,8 +524,7 @@ test-*.svg
 .playwright-cli/*
 *.lscache
 
-# Generated native runtime assets
-src/Hex1b/runtimes/linux-arm64/native/libhex1binterop.so
-src/Hex1b/runtimes/osx-x64/native/libhex1binterop.dylib
-src/Hex1b/runtimes/osx-arm64/native/libhex1binterop.dylib
+# Generated native runtime assets (built from src/Hex1b/native by the build; CI packs per-RID artifacts)
+src/Hex1b/runtimes/*/native/libhex1binterop.so
+src/Hex1b/runtimes/*/native/libhex1binterop.dylib
 aspire.config.json
