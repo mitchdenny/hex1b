@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Threading.Channels;
+using Hex1b.Input;
 using Hex1b.Sixel;
 using Hex1b.Tokens;
 
@@ -635,6 +636,27 @@ public class KittyConsoleProbeTests
     }
 
     [TestMethod]
+    [DataRow(true, DisplayName = "Sixel declared")]
+    [DataRow(false, DisplayName = "Sixel probed")]
+    public async Task EnterRawModeAsync_DetectionDisabled_SendsNoKittyQueryAndLeavesReplyAsInput(bool sixelDeclared)
+    {
+        using var driver = new FakeConsoleDriver("\x1b[?1ux");
+        var adapter = new ConsolePresentationAdapter(driver, kgpProbeTimeout: ShortProbe).WithKittyKeyboard(false);
+        if (sixelDeclared)
+            adapter.WithSixelSupport(SixelPresentationSupport.None);
+        await using var _ = adapter;
+        await adapter.EnterRawModeAsync(TestContext.Current.CancellationToken);
+        var input = await DrainPrefetchedAsync(adapter);
+
+        var written = driver.WrittenText;
+        Assert.DoesNotContain("\x1b[?u", written);
+        Assert.AreEqual(!sixelDeclared, written.Contains("\x1b[c", StringComparison.Ordinal),
+            "Without Kitty detection, DA1 is sent only for Sixel discovery, as before.");
+        Assert.IsFalse(adapter.Capabilities.SupportsKittyKeyboard);
+        Assert.AreEqual("\x1b[?1ux", input);
+    }
+
+    [TestMethod]
     public async Task EnterRawModeAsync_UnsupportedHost_FallsBackWithinDefaultDeadline()
     {
         using var driver = new FakeConsoleDriver();
@@ -736,8 +758,65 @@ public class KittyConsoleProbeTests
         Assert.AreEqual(0, host.Pops);
         Assert.DoesNotContain("\x1b[>31u", host.Written);
         Assert.DoesNotContain("\x1b[<u", host.Written);
-        Assert.AreEqual(4, host.MainFlags);
-        Assert.AreEqual(8, host.AlternateFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, host.MainFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, host.AlternateFlags);
+    }
+
+    // High-latency links can deliver the support and DA1 replies after the probe deadline.
+    // They then reach the legacy input path and must not become keystrokes.
+    [TestMethod]
+    public async Task App_RepliesAfterProbeDeadline_DoNotBecomeKeystrokes()
+    {
+        await using var host = new KittyConsoleHost { ProbeReply = null, Da1Conclusive = false };
+        var text = "";
+        Hex1bApp? app = null;
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithHex1bApp(_ => { }, instance =>
+            {
+                app = instance;
+                return context => context.TextBox(text).OnTextChanged(args => text = args.NewText);
+            })
+            .WithPresentation(host.Adapter).WithDimensions(30, 6).Build();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var run = terminal.RunAsync(cancellation.Token);
+        try
+        {
+            await WaitForAsync(() => app is not null && host.Written.Contains("\x1b[?1049h", StringComparison.Ordinal),
+                "app started");
+            Assert.IsFalse(host.Adapter.Capabilities.SupportsKittyKeyboard);
+
+            host.Inject("a\x1b[?1u\x1b[?62;4cb");
+            await WaitForAsync(() => text.Contains('b'), "typed text");
+            Assert.AreEqual("ab", text);
+            Assert.AreEqual(0, host.Pushes);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try
+            {
+                await run.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task App_KittyCapableHost_DetectionDisabled_NeverPushesOrPops()
+    {
+        await using var host = new KittyConsoleHost { KittyDetection = false };
+        await RunAppAsync(host, async (app, _) =>
+        {
+            await WaitForAsync(() => host.Written.Contains("\x1b[?1049h", StringComparison.Ordinal), "tui entered");
+            Assert.IsNull(app.InputSourceReportsKeyReleases);
+        });
+
+        Assert.IsFalse(host.Adapter.Capabilities.SupportsKittyKeyboard);
+        Assert.DoesNotContain("\x1b[?u", host.Written);
+        Assert.AreEqual(0, host.Pushes);
+        Assert.AreEqual(0, host.Pops);
     }
 
     [TestMethod]
@@ -771,8 +850,8 @@ public class KittyConsoleProbeTests
 
         Assert.AreEqual(0, host.Pushes);
         Assert.AreEqual(0, host.Pops, "A rejected push must not be followed by an unbalanced pop.");
-        Assert.AreEqual(4, host.MainFlags);
-        Assert.AreEqual(8, host.AlternateFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, host.MainFlags);
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, host.AlternateFlags);
     }
 
     private static void AssertBalanced(KittyConsoleHost host, int expectedPushes)
@@ -781,8 +860,8 @@ public class KittyConsoleProbeTests
         Assert.AreEqual(expectedPushes, host.Pops);
         Assert.IsTrue(host.PushesOnAlternate == expectedPushes && host.PopsOnAlternate == expectedPushes,
             "Push and pop must both target the alternate screen's stack.");
-        Assert.AreEqual(4, host.MainFlags, "The main screen's stack must be untouched.");
-        Assert.AreEqual(8, host.AlternateFlags, "The alternate screen's stack must be restored.");
+        Assert.AreEqual(KittyKeyboardFlags.ReportAlternateKeys, host.MainFlags, "The main screen's stack must be untouched.");
+        Assert.AreEqual(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes, host.AlternateFlags, "The alternate screen's stack must be restored.");
     }
 
     private static async Task<Hex1bApp> RunAppAsync(
@@ -866,20 +945,22 @@ public class KittyConsoleProbeTests
         public int? EffectiveFlags { get; init; } = 31;
         public bool FailPush { get; init; }
 
+        public bool KittyDetection { get; init; } = true;
+
         public ConsolePresentationAdapter Adapter => _adapter ??= new ConsolePresentationAdapter(
-            this, kittyDa1Conclusive: Da1Conclusive);
+            this, kittyDa1Conclusive: Da1Conclusive).WithKittyKeyboard(KittyDetection);
 
         public int Pushes { get; private set; }
         public int Pops { get; private set; }
         public int PushesOnAlternate { get; private set; }
         public int PopsOnAlternate { get; private set; }
         public bool ReleaseReportsObserved { get; private set; }
-        public int MainFlags
+        public KittyKeyboardFlags? MainFlags
         {
-            get { lock (_written) return _state.InAlternateScreen ? -1 : _state.InputModes.KittyKeyboardFlags; }
+            get { lock (_written) return _state.InAlternateScreen ? null : _state.InputModes.KittyKeyboardFlags; }
         }
 
-        public int AlternateFlags { get; private set; } = 8;
+        public KittyKeyboardFlags AlternateFlags { get; private set; } = KittyKeyboardFlags.ReportAllKeysAsEscapeCodes;
 
         public string Written
         {
@@ -933,6 +1014,8 @@ public class KittyConsoleProbeTests
         }
 
         private void Enqueue(string text) => _input.Writer.TryWrite(Encoding.ASCII.GetBytes(text));
+
+        public void Inject(string text) => Enqueue(text);
 
         public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
         {

@@ -62,6 +62,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly IHex1bTerminalWorkloadAdapter _workload;
     private readonly Hex1bTerminalInputMode _workloadInputMode;
     private readonly Func<CancellationToken, Task<int>>? _runCallback;
+    private readonly bool _drainOutputToEof;
     private readonly IReadOnlyList<IHex1bTerminalWorkloadFilter> _workloadFilters;
     private readonly IReadOnlyList<IHex1bTerminalPresentationFilter> _presentationFilters;
     private readonly CancellationTokenSource _disposeCts = new();
@@ -117,6 +118,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private int _alternateScreenSavedCursorY; // Saved cursor Y for alternate screen (mode 1049)
     private Task? _inputProcessingTask;
     private Task? _outputProcessingTask;
+    private readonly object _outputReadLock = new();
+    // The output pump's in-flight read, set only while it waits for data the workload has not produced yet.
+    private Task? _pendingOutputRead;
+    private TaskCompletionSource? _outputReadPendingSignal;
     private readonly TaskCompletionSource<(string PumpName, Exception Error)> _pumpFaultTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _writeSequence; // Monotonically increasing write order counter
@@ -164,6 +169,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private static readonly bool s_inputDecoderIsBroken = OperatingSystem.IsBrowser();
     private string _incompleteSequenceBuffer = ""; // Buffers incomplete ANSI escape sequences across workload output reads
     private readonly InputSequenceParser _presentationInputParser = new();
+    private string _legacyPendingPresentationInput = "";
     
     // Escape-sequence timeout: channel-based architecture for zero-alloc disambiguation.
     // A background reader writes data events, and a reusable timer writes timeout
@@ -372,6 +378,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         _workload = workload;
         _workloadInputMode = inputMode;
         _runCallback = options.RunCallback;
+        _drainOutputToEof = options.DrainOutputToEof;
         _workloadFilters = options.WorkloadFilters?.ToList() ?? [];
         _presentationFilters = options.PresentationFilters?.ToList() ?? [];
         _timeProvider = options.TimeProvider ?? TimeProvider.System;
@@ -609,7 +616,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// workload lifecycle.
     /// </para>
     /// <para>
-    /// For process and HMP1 workloads, normal completion
+    /// For builder-owned app and flow workloads, processes and HMP1 workloads, normal completion
     /// also waits for remaining output to be applied to the terminal and sent to
     /// the presentation adapter. Cancellation can interrupt this drain.
     /// </para>
@@ -635,8 +642,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             runFailure = ex;
         }
 
-        // Stop pumps (via dispose cancellation token)
-        _disposeCts.Cancel();
+        // Release the console reader before restoring raw mode.
+        await StopPresentationInputAsync();
 
         Exception? keyboardFailure = null;
         if (_presentation != null)
@@ -741,16 +748,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             throw failure;
         }
 
-        int exitCode;
-        try
-        {
-            exitCode = await runTask;
-        }
-        finally
-        {
-            if (_workload is Hex1bAppWorkloadAdapter { IsDisposed: true } && _outputProcessingTask is not null)
-                await _outputProcessingTask.WaitAsync(_disposeCts.Token);
-        }
+        var exitCode = await runTask;
         _workloadCompleted = true;
         if (_presentation is ITerminalLifecycleAwarePresentationAdapter completedAdapter)
             completedAdapter.TerminalCompleted(exitCode);
@@ -769,16 +767,90 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     {
         var exitCode = await runTask;
 
-        // Process exit drains stdout/stderr into the adapter's channel, not into
-        // the terminal. Finish applying and presenting those bytes before shutdown.
-        if (_workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess or Hmp1WorkloadAdapter &&
-            _outputProcessingTask is not null)
-            await _outputProcessingTask.WaitAsync(ct);
+        // Completion queues final output; finish applying and presenting it
+        // before shutdown cancels the output pump.
+        // Apps acknowledge cancellation by returning normally; do not turn that
+        // graceful exit into an exception by starting a drain with a canceled token.
+        if (!ct.IsCancellationRequested && _outputProcessingTask is not null)
+        {
+            // Owned app and flow producers close their output before returning. Process and
+            // HMP1 output may trail disconnect, but also reliably reach EOF.
+            if (_drainOutputToEof ||
+                _workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess or Hmp1WorkloadAdapter)
+                await _outputProcessingTask.WaitAsync(ct);
+            else
+                await WaitForOutputDrainedAsync(_outputProcessingTask, ct);
+            if (_presentation is not null)
+                await _presentation.FlushAsync(ct);
+        }
 
         if (_workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess)
             await ExpireLocalProgramStatusAsync(ct);
 
         return exitCode;
+    }
+
+    internal Task OutputPumpCompletion => _outputProcessingTask ?? Task.CompletedTask;
+
+    private async Task StopPresentationInputAsync()
+    {
+        _disposeCts.Cancel();
+        if (_inputProcessingTask is not null)
+            await _inputProcessingTask.ConfigureAwait(false);
+    }
+
+    // Completes when the pump reaches EOF or has an incomplete output read.
+    private async Task WaitForOutputDrainedAsync(Task outputProcessingTask, CancellationToken ct)
+    {
+        while (!outputProcessingTask.IsCompleted)
+        {
+            Task readPending;
+            lock (_outputReadLock)
+            {
+                if (_pendingOutputRead is { IsCompleted: false } && !HasUnreceivedAppOutput())
+                    return;
+                _outputReadPendingSignal ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                readPending = _outputReadPendingSignal.Task;
+            }
+
+            await Task.WhenAny(readPending, outputProcessingTask).WaitAsync(ct);
+        }
+
+        await outputProcessingTask.WaitAsync(ct);
+    }
+
+    private int _appOutputReadsReceived;
+
+    // A pending channel read may already hold an item whose continuation has not run;
+    // the pump is only idle once it has received every item the adapter handed out.
+    private bool HasUnreceivedAppOutput()
+        => _workload is Hex1bAppWorkloadAdapter app &&
+           (app.HasQueuedOutput || app.AsyncOutputReadClaims != Volatile.Read(ref _appOutputReadsReceived));
+
+    private async ValueTask<T> AwaitOutputReadAsync<T>(ValueTask<T> read)
+    {
+        if (read.IsCompleted)
+            return await read;
+
+        var pending = read.AsTask();
+        TaskCompletionSource? signal;
+        lock (_outputReadLock)
+        {
+            _pendingOutputRead = pending;
+            signal = _outputReadPendingSignal;
+            _outputReadPendingSignal = null;
+        }
+        signal?.TrySetResult();
+
+        try
+        {
+            return await pending;
+        }
+        finally
+        {
+            lock (_outputReadLock)
+                _pendingOutputRead = null;
+        }
     }
 
     /// <summary>
@@ -876,6 +948,20 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     {
         try
         {
+            // Raw-mode entry may probe the same input stream; a concurrent read can take the
+            // bytes a probe poll already reported and leave the other reader blocked for good.
+            if (_rawModeEntryTask is { } rawModeEntry)
+            {
+                try
+                {
+                    await rawModeEntry.WaitAsync(ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    // Raw-mode failures surface through RunAsync; reading may still proceed.
+                }
+            }
+
             while (!ct.IsCancellationRequested && _presentation != null)
             {
                 PresentationInputReadAwaiter read;
@@ -916,16 +1002,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// </summary>
     private void OnEscapeFlushTimerFired(object? state)
     {
-        _presentationInputChannel.Writer.TryWrite(PresentationInputEvent.Timeout((int)state!));
+        _presentationInputChannel.Writer.TryWrite(PresentationInputEvent.Timeout(state is int generation ? generation : 0));
     }
 
     private async Task PumpPresentationInputAsync(CancellationToken ct)
     {
+        var readerTask = Task.Run(() => PumpPresentationReaderAsync(ct));
         try
         {
-            // Spin up the background reader that feeds raw data into the channel.
-            _ = Task.Run(() => PumpPresentationReaderAsync(ct), ct);
-
             await foreach (var item in _presentationInputChannel.Reader.ReadAllAsync(ct))
             {
                 if (item.IsTimeout)
@@ -934,6 +1018,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     // here would emit a key or destroy a split paste-end/protocol marker.
                     if (_inBracketedPaste)
                         continue;
+
+                    if (item.Generation == 0)
+                    {
+                        if (_legacyPendingPresentationInput.Length > 0)
+                        {
+                            var flushed = _legacyPendingPresentationInput;
+                            _legacyPendingPresentationInput = "";
+                            await DispatchPresentationTokensAsync(AnsiTokenizer.Tokenize(flushed), ct);
+                        }
+                        continue;
+                    }
 
                     // A timer for an earlier prefix can be queued behind newer input.
                     if (item.Generation != _escapeFlushGeneration)
@@ -949,11 +1044,21 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
                 var data = item.Data;
                 _metrics.TerminalInputBytes.Record(data.Length);
+                var framed = _presentationInputParser.PendingLength > 0 || _presentationInputParser.InPaste ||
+                    _presentationInputParser.IsDiscarding ||
+                    (_legacyPendingPresentationInput.Length == 0 && !_inBracketedPaste &&
+                        (_workload is Hex1bAppWorkloadAdapter app
+                            ? app.Capabilities.SupportsKittyKeyboard
+                            : IsEnhancedInputActive(_workload)));
 
                 // Cancel any pending escape-sequence timeout — real data arrived.
-                _escapeFlushGeneration++;
-                _escapeFlushTimer?.Dispose();
-                _escapeFlushTimer = null;
+                _escapeFlushTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                if (framed || _escapeFlushGeneration != 0)
+                {
+                    _escapeFlushGeneration++;
+                    _escapeFlushTimer?.Dispose();
+                    _escapeFlushTimer = null;
+                }
 
                 // Tokenize input the same way we tokenize output, preserving
                 // incomplete escape sequences across read boundaries. Kitty KGP
@@ -979,7 +1084,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     decodedText = new string(chars, 0, charsWritten);
                 }
 
-                await DispatchCompleteInputTextAsync(decodedText, ct, queryEpoch: item.QueryEpoch);
+                if (framed)
+                {
+                    await DispatchCompleteInputTextAsync(decodedText, ct, queryEpoch: item.QueryEpoch);
+                }
+                else
+                {
+                    var (complete, pending) = ExtractIncompleteEscapeSequence(_legacyPendingPresentationInput + decodedText);
+                    _legacyPendingPresentationInput = pending;
+                    if (complete.Length > 0)
+                        await DispatchPresentationTokensAsync(AnsiTokenizer.Tokenize(complete), ct);
+                }
 
                 // Token buffering belongs to event decoding and filter notifications,
                 // not the raw transport. Forward each original read exactly once;
@@ -992,7 +1107,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 // If there is an incomplete escape sequence and the timeout is enabled,
                 // start (or restart) the reusable timer.
                 // Discarding never arms the timer: it lasts until a terminator or resync.
-                if (_presentationInputParser.PendingLength > 0 && !_presentationInputParser.IsDiscarding &&
+                if (!framed && _legacyPendingPresentationInput.Length > 0 && _escapeTimeout > TimeSpan.Zero)
+                {
+                    _escapeFlushTimer ??= _timeProvider.CreateTimer(
+                        OnEscapeFlushTimerFired, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                    _escapeFlushTimer.Change(_escapeTimeout, Timeout.InfiniteTimeSpan);
+                }
+                else if (framed && _presentationInputParser.PendingLength > 0 && !_presentationInputParser.IsDiscarding &&
                     _escapeTimeout > TimeSpan.Zero)
                 {
                     // Each arm owns a generation so a stale expiry cannot flush a newer prefix.
@@ -1010,6 +1131,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             ReportPumpFault("presentation input pump", ex);
+        }
+        finally
+        {
+            await readerTask;
         }
     }
     
@@ -1045,26 +1170,24 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             {
                 _appPresentationLock.Release();
             }
-            if (tokens.Count == 0)
-                continue;
-
-            _metrics.TerminalInputTokens.Record(tokens.Count);
-
-            // Notify presentation filters of input FROM presentation
-            await NotifyPresentationFiltersInputAsync(tokens);
-
-            // Notify workload filters of input going TO workload
-            await NotifyWorkloadFiltersInputAsync(tokens);
-
-            if (_workloadInputMode == Hex1bTerminalInputMode.ParsedEvents)
-            {
-                if (carriedCount > 0)
-                    await DispatchTokensAsEventsAsync(tokens.Take(carriedCount).ToArray(), _workload, carriedEpoch, ct);
-                if (carriedCount < tokens.Count)
-                    await DispatchTokensAsEventsAsync(
-                        carriedCount == 0 ? tokens : tokens.Skip(carriedCount).ToArray(), _workload, queryEpoch, ct);
-            }
+            if (tokens.Count > 0)
+                await DispatchPresentationTokensAsync(tokens, ct, framed: true, carriedCount, carriedEpoch, queryEpoch);
         }
+    }
+
+    private async Task DispatchPresentationTokensAsync(IReadOnlyList<AnsiToken> tokens, CancellationToken ct,
+        bool framed = false, int carriedCount = 0, int carriedEpoch = 0, int queryEpoch = 0)
+    {
+        _metrics.TerminalInputTokens.Record(tokens.Count);
+        await NotifyPresentationFiltersInputAsync(tokens);
+        await NotifyWorkloadFiltersInputAsync(tokens);
+        if (_workloadInputMode != Hex1bTerminalInputMode.ParsedEvents)
+            return;
+        if (carriedCount > 0)
+            await DispatchTokensAsEventsAsync(tokens.Take(carriedCount).ToArray(), _workload, carriedEpoch, ct, framed);
+        if (carriedCount < tokens.Count)
+            await DispatchTokensAsEventsAsync(
+                carriedCount == 0 ? tokens : tokens.Skip(carriedCount).ToArray(), _workload, queryEpoch, ct, framed);
     }
     
     /// <summary>
@@ -1072,12 +1195,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// Handles bracketed paste accumulation: detects ESC[200~ (start) and ESC[201~ (end)
     /// markers, streaming paste data through a PasteContext instead of individual key events.
     /// </summary>
-    private async Task DispatchTokensAsEventsAsync(IReadOnlyList<AnsiToken> tokens, IHex1bTerminalWorkloadAdapter workload, int queryEpoch, CancellationToken ct)
+    private async Task DispatchTokensAsEventsAsync(IReadOnlyList<AnsiToken> tokens, IHex1bTerminalWorkloadAdapter workload,
+        int queryEpoch, CancellationToken ct, bool framed)
     {
         foreach (var token in tokens)
         {
             ct.ThrowIfCancellationRequested();
-            if (workload is Hex1bAppWorkloadAdapter appAdapter && appAdapter.ObserveKeyboardReport(token, queryEpoch))
+            if (framed && workload is Hex1bAppWorkloadAdapter appAdapter && appAdapter.ObserveKeyboardReport(token, queryEpoch))
                 continue;
             
             // Check for bracketed paste start/end markers
@@ -1120,8 +1244,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 // Non-text tokens during paste (mouse, special keys) fall through to normal dispatch
             }
             
-            var enhanced = IsEnhancedInputActive(workload);
-            var evt = InputTokenToEvent(token, enhanced);
+            var evt = framed ? InputTokenToEvent(token, IsEnhancedInputActive(workload)) : TokenToEvent(token);
             if (evt != null)
             {
                 await workload.WriteInputEventAsync(evt, ct);
@@ -1170,16 +1293,22 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private bool IsEnhancedInputActive(IHex1bTerminalWorkloadAdapter workload)
         => workload is Hex1bAppWorkloadAdapter app
             ? app.ConfirmedEnhancedInput == true
-            : (InputModes.KittyKeyboardFlags & 31) != 0;
+            : (InputModes.KittyKeyboardFlags & KittyKeyboardFlags.All) != KittyKeyboardFlags.None;
 
     internal static Hex1bEvent? InputTokenToEvent(AnsiToken token, bool enhanced)
     {
+        if (token is ControlCharacterToken { Character: '\0' })
+            return new Hex1bKeyEvent(Hex1bKey.Spacebar, '\0', Hex1bModifiers.Control);
+        if (token is UnrecognizedSequenceToken { Sequence: "\x1b[" })
+            return new Hex1bKeyEvent(Hex1bKey.None, '[', Hex1bModifiers.Alt);
         if (!enhanced && token is UnrecognizedSequenceToken unrecognized &&
             KittyKeyboardInput.IsCursorPositionReport(unrecognized.Sequence))
         {
             var legacy = AnsiTokenizer.Tokenize(unrecognized.Sequence);
             return legacy.Count == 1 ? TokenToEvent(legacy[0]) : null;
         }
+        if (enhanced && token is UnrecognizedSequenceToken kitty && KittyKeyboardInput.TryDecode(kitty.Sequence, out var key))
+            return key;
         return TokenToEvent(token);
     }
 
@@ -1221,7 +1350,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             KgpToken => null,
             
             // Unrecognized sequences may contain Alt+key combinations or bare Escape
-            UnrecognizedSequenceToken unrec when KittyKeyboardInput.TryDecode(unrec.Sequence, out var key) => key,
             UnrecognizedSequenceToken unrec => UnrecognizedToKeyEvent(unrec),
             
             // Other tokens don't represent user input
@@ -1337,7 +1465,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     {
         return token.Character switch
         {
-            '\0' => new Hex1bKeyEvent(Hex1bKey.Spacebar, '\0', Hex1bModifiers.Control),
             '\r' or '\n' => new Hex1bKeyEvent(Hex1bKey.Enter, token.Character, Hex1bModifiers.None),
             '\t' => new Hex1bKeyEvent(Hex1bKey.Tab, token.Character, Hex1bModifiers.None),
             // \b (0x08) and DEL (0x7F) are both treated as Backspace. The \b case also falls
@@ -1361,8 +1488,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             return new Hex1bKeyEvent(Hex1bKey.Escape, '\x1b', Hex1bModifiers.None);
         }
-        if (seq == "\x1b[")
-            return new Hex1bKeyEvent(Hex1bKey.None, '[', Hex1bModifiers.Alt);
         
         // Alt+key combination: ESC followed by a character
         if (seq.Length == 2 && seq[0] == '\x1b')
@@ -1420,8 +1545,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         var encoding = evt is Hex1bMouseEvent && modes.MouseEncoding == TerminalMouseEncoding.Legacy
             ? Encoding.Latin1 : Encoding.UTF8;
         var text = encoding.GetString(bytes);
-        if (evt is Hex1bKeyEvent { Key: Hex1bKey.None, Modifiers: Hex1bModifiers.None } &&
-            (modes.KittyKeyboardFlags & 8) == 0)
+        var textEvent = evt is Hex1bKeyEvent { Key: Hex1bKey.None, Modifiers: Hex1bModifiers.None } &&
+            !modes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes);
+        if ((modes.KittyKeyboardFlags & KittyKeyboardFlags.All) != KittyKeyboardFlags.None &&
+            evt is Hex1bKeyEvent keyEvent &&
+            text.StartsWith("\x1b[", StringComparison.Ordinal) && text.EndsWith('u') &&
+            (!textEvent || text != keyEvent.Text))
+        {
+            // Output tokenization would interpret a Kitty key report as cursor restore.
+            tokens = [new UnrecognizedSequenceToken(text)];
+        }
+        else if (textEvent)
         {
             tokens = [new TextToken(text)];
         }
@@ -1447,7 +1581,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private static Hex1bModifiers DecodeXtermModifiers(int modifierCode)
     {
         if (modifierCode < 2) return Hex1bModifiers.None;
-        return (Hex1bModifiers)((modifierCode - 1) & 0xff);
+        return (Hex1bModifiers)((modifierCode - 1) & (int)(Hex1bModifiers.Shift | Hex1bModifiers.Alt | Hex1bModifiers.Control));
     }
     
     private async Task PumpWorkloadOutputAsync(CancellationToken ct)
@@ -1467,13 +1601,15 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 Hmp1CommandMarkState? commandMarkState = null;
                 Hmp1WorkloadAdapter? remoteSource = null;
                 var isStateSync = false;
+                var keyboardQueryEpoch = 0;
+                var popsAppKeyboard = false;
                 byte[]? pooledItemBuffer = null;
                 List<AnsiToken>? pooledItemTokens = null;
                 Action<List<AnsiToken>>? pooledItemTokensReturn = null;
 
                 if (_workload is IHmp1TerminalOutputSource remoteWorkload)
                 {
-                    var item = await remoteWorkload.ReadTerminalOutputAsync(ct);
+                    var item = await AwaitOutputReadAsync(remoteWorkload.ReadTerminalOutputAsync(ct));
                     remoteState = item.State;
                     animationState = item.AnimationState;
                     activityState = item.ActivityState;
@@ -1486,16 +1622,20 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 }
                 else if (_workload is IHex1bTerminalTokenWorkloadAdapter tokenWorkload)
                 {
-                    var item = await tokenWorkload.ReadOutputItemAsync(ct);
+                    var item = await AwaitOutputReadAsync(tokenWorkload.ReadOutputItemAsync(ct));
+                    if (_workload is Hex1bAppWorkloadAdapter appOutput)
+                        Volatile.Write(ref _appOutputReadsReceived, appOutput.AsyncOutputReadClaims);
                     data = item.Bytes;
                     preTokenizedTokens = item.Tokens;
                     pooledItemBuffer = item.PooledBuffer;
                     pooledItemTokens = item.PooledTokens;
                     pooledItemTokensReturn = item.PooledTokensReturn;
+                    keyboardQueryEpoch = item.KeyboardQueryEpoch;
+                    popsAppKeyboard = item.PopsAppKeyboard;
                 }
                 else
                 {
-                    data = await _workload.ReadOutputAsync(ct);
+                    data = await AwaitOutputReadAsync(_workload.ReadOutputAsync(ct));
                 }
                 
                 if (data.IsEmpty && remoteState is null && animationState is null &&
@@ -1509,21 +1649,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     // Channel empty - this is a frame boundary
                     await NotifyWorkloadFiltersFrameCompleteAsync();
 
-                    // Process reads return empty only at EOF (or cancellation).
-                    // Other workloads can return empty between frames and must keep pumping.
-                    if (_workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess ||
-                        _workload is Hmp1WorkloadAdapter { OutputCompleted: true } ||
-                        _workload is Hex1bAppWorkloadAdapter { IsDisposed: true })
-                    {
-                        if (_workload is Hex1bTerminalChildProcess { HasExited: false } child)
-                            await child.WaitForExitAsync(ct);
-                        localWorkloadEnded = _workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess;
-                        break;
-                    }
-                    
-                    // Small delay to prevent busy-waiting in headless mode
-                    await Task.Delay(10, ct);
-                    continue;
+                    // Some adapters report cancellation with an empty read; that is not end of output.
+                    ct.ThrowIfCancellationRequested();
+
+                    // An empty read is EOF: the workload ended and all buffered output was read.
+                    if (_workload is Hex1bTerminalChildProcess { HasExited: false } child)
+                        await child.WaitForExitAsync(ct);
+                    localWorkloadEnded = _workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess;
+                    break;
                 }
 
                 Interlocked.Add(ref _outputBytesRead, data.Length);
@@ -1565,7 +1698,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     // Native/raw presentations own the original workload bytes. Forward each
                     // read before framing, decoding, filters, raster work, or snapshots.
                     var passthroughStarted = Stopwatch.GetTimestamp();
-                    await WriteAppPresentationAsync(data, ct);
+                    await WriteAppPresentationAsync(data, keyboardQueryEpoch, popsAppKeyboard, ct);
                     _metrics.TerminalRawPassthroughDuration.Record(
                         Stopwatch.GetElapsedTime(passthroughStarted).TotalMilliseconds);
                     _metrics.TerminalOutputBytes.Record(data.Length);
@@ -1636,7 +1769,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         if (_disposed)
                             continue;
                         var filteredBytes = Tokens.AnsiTokenUtf8Serializer.Serialize(filteredTokens);
-                        await WriteAppPresentationAsync(filteredBytes, ct);
+                        await WriteAppPresentationAsync(filteredBytes, keyboardQueryEpoch, popsAppKeyboard, ct);
                         _metrics.TerminalOutputBytes.Record(filteredBytes.Length);
                     }
                 }
@@ -3917,9 +4050,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             case UnrecognizedSequenceToken unrecognized:
                 var keyboardMode = _inAlternateScreen ? _alternateKeyboardMode : _mainKeyboardMode;
                 if (keyboardMode.Apply(unrecognized.Sequence, out var keyboardQuery) && keyboardQuery &&
-                    !_presentation.AnswersProtocolQueriesDirectly && _workload is not Hex1bAppWorkloadAdapter)
+                    !_presentation.AnswersProtocolQueriesDirectly &&
+                    _workload is not Hex1bAppWorkloadAdapter { Capabilities.SupportsKittyKeyboard: true })
                 {
-                    _ = SendProtocolResponseAsync(Encoding.ASCII.GetBytes($"\x1b[?{keyboardMode.Flags}u"));
+                    _ = SendProtocolResponseAsync(Encoding.ASCII.GetBytes($"\x1b[?{(int)keyboardMode.Flags}u"));
                 }
                 break;
                 
@@ -7135,8 +7269,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (!TryBeginDisposalAndResetScreenOwnedState())
+        if (!TryBeginDisposalAndResetScreenOwnedState(out var exitAlternateScreen))
             return;
+
+        StopPresentationInputAsync().GetAwaiter().GetResult();
 
         // Complete any active paste context
         if (_activePasteContext != null)
@@ -7169,7 +7305,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var exitSequences = Input.MouseParser.DisableMouseTracking +
                 "\x1b[?2004l" + // Disable bracketed paste mode
                 "\x1b[?25h" +   // Show cursor
-                "\x1b[?1049l";  // Exit alternate screen
+                (exitAlternateScreen || _appHostEnteredAlternateScreen ? "\x1b[?1049l" : "");
             Step(() => presentation.WriteOutputAsync(System.Text.Encoding.UTF8.GetBytes(exitSequences), default).AsTask().GetAwaiter().GetResult());
             Step(() => presentation.FlushAsync().AsTask().GetAwaiter().GetResult());
             Step(() => presentation.ExitRawModeAsync().AsTask().GetAwaiter().GetResult());
@@ -7180,7 +7316,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         Step(() => _workload.DisposeAsync().AsTask().GetAwaiter().GetResult());
         Step(() => _escapeFlushTimer?.Dispose());
         Step(() => _kgpAnimationTimer?.Dispose());
-        Step(_disposeCts.Cancel);
         Step(_disposeCts.Dispose);
         ThrowCleanupFailures(failures);
     }
@@ -7188,8 +7323,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (!TryBeginDisposalAndResetScreenOwnedState())
+        if (!TryBeginDisposalAndResetScreenOwnedState(out var exitAlternateScreen))
             return;
+
+        await StopPresentationInputAsync();
 
         // Complete any active paste context
         if (_activePasteContext != null)
@@ -7224,7 +7361,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 "\x1b[?2004l" + // Disable bracketed paste mode
                 "\x1b[0m" +     // Reset text attributes (prevents inverted text from leaking)
                 "\x1b[?25h" +   // Show cursor
-                "\x1b[?1049l";  // Exit alternate screen
+                (exitAlternateScreen || _appHostEnteredAlternateScreen ? "\x1b[?1049l" : "");
             await StepAsync(() => presentation.WriteOutputAsync(System.Text.Encoding.UTF8.GetBytes(exitSequences), default));
             await StepAsync(() => presentation.FlushAsync());
             // Exit raw mode before disposing
@@ -7236,15 +7373,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         await StepAsync(_workload.DisposeAsync);
         await StepAsync(() => { _escapeFlushTimer?.Dispose(); return ValueTask.CompletedTask; });
         await StepAsync(() => { _kgpAnimationTimer?.Dispose(); return ValueTask.CompletedTask; });
-        await StepAsync(() => { _disposeCts.Cancel(); return ValueTask.CompletedTask; });
         await StepAsync(() => { _disposeCts.Dispose(); return ValueTask.CompletedTask; });
         ThrowCleanupFailures(failures);
     }
 
-    private bool TryBeginDisposalAndResetScreenOwnedState()
+    private bool TryBeginDisposalAndResetScreenOwnedState(out bool exitAlternateScreen)
     {
         lock (_bufferLock)
         {
+            // DECRST 1049 restores the host cursor even when already in the
+            // normal buffer; only emit it for an outstanding alternate screen.
+            exitAlternateScreen = _inAlternateScreen;
             if (_disposed)
                 return false;
 

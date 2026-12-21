@@ -325,7 +325,7 @@ public static class AnsiTokenizer
         var parameters = text[paramStart..end];
 
         // Preserve complete keyboard fields for the input decoder, not output cursor commands.
-        if (!isPrivateMode && (parameters.Contains(':') || options.EnhancedInput) &&
+        if (options.EnhancedInput && !isPrivateMode &&
             command is 'A' or 'B' or 'C' or 'D' or 'E' or 'F' or 'H' or 'P' or 'Q' or 'R' or 'S' or '~')
         {
             tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
@@ -447,9 +447,10 @@ public static class AnsiTokenizer
                 break;
 
             case 'u':
-                // Only parameterless CSI u restores the cursor. Preserve keyboard events and
-                // prefixed keyboard negotiation sequences without interpreting them as output.
-                if (isPrivateMode || parameters.Length > 0)
+                // Preserve keyboard negotiation prefixes in both modes. Only enhanced input
+                // treats the other parameterized forms as keyboard events.
+                if (isPrivateMode || (parameters.Length > 0 &&
+                    (options.EnhancedInput || parameters[0] is '>' or '=' or '<')))
                 {
                     tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
                 }

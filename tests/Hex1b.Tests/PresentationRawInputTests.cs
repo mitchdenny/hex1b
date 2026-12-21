@@ -614,7 +614,7 @@ public partial class PresentationRawInputTests
     [DataRow("E7958C", "界")]
     [DataRow("C328", "\ufffd(")]
     [DataRow("C280", "")]
-    [DataRow("C285", "")]
+    [DataRow("C29F", "")]
     public async Task WriteInputAsync_AppFallback_BuffersIncompleteScalars(string hex, string expected)
     {
         using var workload = new Hex1bAppWorkloadAdapter();

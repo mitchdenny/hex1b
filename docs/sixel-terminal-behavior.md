@@ -870,7 +870,8 @@ with parameter 4 → confirmed native support (`SixelSupport = Native`,
 Sixel discovery entirely, including on paths declared `None` or `Unknown`: no
 XTWINOPS or cell-size queries are sent and the Sixel attribute of any DA1 reply
 is ignored. DA1 itself is still sent, because Kitty keyboard detection uses it
-to conclude that a terminal without a `CSI ? flags u` reply is unsupported.
+to conclude that a terminal without a `CSI ? flags u` reply is unsupported,
+unless that detection is disabled with `WithKittyKeyboard(false)`.
 
 ### Caching and invalidation
 

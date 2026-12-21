@@ -80,6 +80,26 @@ Instead, detection waits for a Kitty reply until the existing startup probe dead
 (about 150 ms) expires. Reply-shaped bytes inside bracketed paste, OSC, APC, DCS, SOS or PM
 strings are treated as input, not as replies, and are passed to the app unchanged.
 
+Detection never extends the startup probe deadline. If a reply arrives after the deadline,
+for example over a high-latency SSH connection, the app keeps legacy input and the late reply
+is not delivered as a keystroke. Once enhanced input is active, a partial escape sequence that
+is split across reads by more than a short timeout is discarded rather than replayed as text
+([#803](https://github.com/mitchdenny/hex1b/issues/803)).
+
+Detection is the only way the console presentation enables enhanced input. To keep legacy
+input even on terminals that support the protocol, disable it on the builder:
+
+```csharp
+await using var terminal = Hex1bTerminal.CreateBuilder()
+    .WithKittyKeyboard(false)
+    .WithHex1bApp(ctx => ctx.Text("Legacy keyboard input"))
+    .Build();
+```
+
+With detection disabled, Hex1b sends no Kitty query. For a custom presentation, call
+`ConsolePresentationAdapter.WithKittyKeyboard(false)` or leave
+`TerminalCapabilities.SupportsKittyKeyboard` unset.
+
 `Hex1bKeyEvent.EventType` distinguishes presses, repeats and releases. Events may also carry
 the Unicode key identity, shifted and base-layout key codes, associated text, and additional
 modifiers, when the terminal reports them. A terminal can grant fewer flags than Hex1b requests,
@@ -98,8 +118,9 @@ b.Key(Hex1bKey.RightArrow).OnHold(async (context, held) =>
 }, "Move right while held");
 ```
 
-A legacy host cannot report a physical release, so the token stays active until another
-cancellation condition occurs. Terminal and operating-system shortcuts can still intercept keys.
+`OnHold` bindings are inactive unless the terminal confirms release reporting, so on a legacy
+host holding the key does not start the callback. Terminal and operating-system shortcuts can
+still intercept keys.
 Run `samples/KittyKeyboardDemo` to see what your terminal reports.
 
 > **Terminal reachability caveat (`Ctrl+Shift+letter`).** Most terminals

@@ -31,16 +31,19 @@ public partial class PresentationRawInputTests
         workload.EnterTuiMode();
         Assert.IsNull(reportsReleases, "Support and a queued push are not confirmation of effective flags.");
         DeliverQueuedOutput(workload);
-        await workload.WriteInputAsync(Encoding.ASCII.GetBytes($"\x1b[?{flags}u\x1b[1;5R\x1b[97u\x1b[13u\x1b[9u\x1b[127u"));
-        if ((flags & 31) == 0)
+        var enhanced = ((KittyKeyboardFlags)flags & KittyKeyboardFlags.All) != KittyKeyboardFlags.None;
+        var keys = enhanced ? "\x1b[97u\x1b[13u\x1b[9u\x1b[127u" : "a\r\t\x7f";
+        await workload.WriteInputAsync(Encoding.ASCII.GetBytes($"\x1b[?{flags}u\x1b[1;5R{keys}"));
+        if (!enhanced)
             Assert.AreEqual(Hex1bKey.F3, TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Key);
         foreach (var key in new[] { Hex1bKey.A, Hex1bKey.Enter, Hex1bKey.Tab, Hex1bKey.Backspace })
             Assert.AreEqual(key, TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Key);
         Assert.AreEqual(expected, reportsReleases);
         workload.ExitTuiMode();
-        await workload.WriteInputAsync("\x1b[?31u\x1b[97u"u8.ToArray());
+        await workload.WriteInputAsync("\x1b[?31u\x1b[97ua"u8.ToArray());
         Assert.AreEqual(Hex1bKey.A, TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Key);
         Assert.AreEqual(false, reportsReleases, "A report after pop cannot restore release guarantees.");
+        Assert.IsFalse(workload.InputEvents.TryRead(out _));
     }
 
     [TestMethod]
@@ -65,15 +68,38 @@ public partial class PresentationRawInputTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task InputEvents_TryPeek_DoesNotConsumeKeysOrExposeSourceTransitions(bool supported)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = supported });
+        var reader = workload.InputEvents;
+        workload.EnterTuiMode();
+        DeliverQueuedOutput(workload);
+        if (supported)
+            await workload.WriteInputAsync("\x1b[?31u"u8.ToArray());
+        var key = new Hex1bKeyEvent(Hex1bKey.A, 'a', Hex1bModifiers.None);
+        Assert.IsTrue(workload.TryWriteInputEvent(key));
+        Assert.IsTrue(reader.CanPeek);
+        Assert.IsTrue(reader.TryPeek(out var peeked));
+        Assert.AreSame(key, peeked);
+        Assert.IsTrue(reader.TryRead(out var read));
+        Assert.AreSame(peeked, read);
+        Assert.IsFalse(reader.TryPeek(out _));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task KittyIngress_ReleaseReachesCustomRoutingWithoutExecutingBindings(bool raw)
     {
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
             EscapeSequenceTimeout = TimeSpan.Zero
         });
+        await ConfirmIngressAsync(raw, presentation, workload);
         var node = new IngressNode { IsFocused = true };
         var ring = new FocusRing();
         ring.Rebuild(node);
@@ -106,7 +132,7 @@ public partial class PresentationRawInputTests
         Assert.IsEmpty(parser.Parse("123u", enhanced: true), "The remainder ends the oversized CSI.");
         var tokens = parser.Parse("\x1b[97u", enhanced: true);
         Assert.AreEqual(Hex1bKey.A, TestSeq.IsType<Hex1bKeyEvent>(
-            Hex1bTerminal.TokenToEvent(TestSeq.Single(tokens))).Key);
+            Hex1bTerminal.InputTokenToEvent(TestSeq.Single(tokens), enhanced: true)).Key);
     }
 
     [TestMethod]
@@ -115,12 +141,14 @@ public partial class PresentationRawInputTests
     public async Task KittyIngress_OneByteReads_PreserveEventsUtf8AndOrdering(bool raw)
     {
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
             EscapeSequenceTimeout = TimeSpan.Zero
         });
+        await ConfirmIngressAsync(raw, presentation, workload);
         foreach (var value in "a\x1b[97:65;2:2;65u\x1b[97;1:3ué😀z"u8.ToArray())
         {
             if (raw)
@@ -154,7 +182,8 @@ public partial class PresentationRawInputTests
         for (var split = 1; split < bytes.Length; split++)
         {
             await using var presentation = new QueuedPresentation();
-            using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+            using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+                { RawInputTimeProvider = new RawClock() };
             await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
             {
                 PresentationAdapter = presentation, WorkloadAdapter = workload,
@@ -205,7 +234,7 @@ public partial class PresentationRawInputTests
             EscapeSequenceTimeout = TimeSpan.Zero
         });
         terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[={flags}u"));
-        Assert.AreEqual(flags, terminal.InputModes.KittyKeyboardFlags);
+        Assert.AreEqual((KittyKeyboardFlags)flags, terminal.InputModes.KittyKeyboardFlags);
         presentation.Enqueue("\x1b[1;5R\x1b[13;5:2~z"u8.ToArray());
         if (!enhanced)
         {
@@ -215,7 +244,7 @@ public partial class PresentationRawInputTests
         }
         var repeat = TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.Events));
         Assert.AreEqual(Hex1bKey.F3, repeat.Key);
-        Assert.AreEqual(Hex1bKeyEventType.Repeat, repeat.EventType);
+        Assert.AreEqual(enhanced ? Hex1bKeyEventType.Repeat : Hex1bKeyEventType.Press, repeat.EventType);
         Assert.AreEqual("z", TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.Events)).Text);
         Assert.IsFalse(workload.Events.TryRead(out _));
     }
@@ -338,11 +367,9 @@ public partial class PresentationRawInputTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task WriteInputAsync_UnsupportedOrUnconfirmedNegotiation_KeepsLegacyF3(bool supported)
+    public async Task WriteInputAsync_UnconfirmedNegotiation_KeepsLegacyF3()
     {
-        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = supported });
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         workload.EnterTuiMode();
         await workload.WriteInputAsync("\x1b[1;5R\x1b[13~z"u8.ToArray());
         AssertCtrlF3(await ReadAsync(workload.InputEvents));
@@ -351,9 +378,33 @@ public partial class PresentationRawInputTests
         Assert.IsFalse(workload.InputEvents.TryRead(out _));
     }
 
+    [TestMethod]
+    public async Task WriteInputAsync_UnsupportedHost_PreservesImmediateLegacyScalarEvents()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await workload.WriteInputAsync("\x1b"u8.ToArray());
+        Assert.IsTrue(workload.InputEvents.TryRead(out var escape));
+        Assert.AreEqual(Hex1bKey.Escape, TestSeq.IsType<Hex1bKeyEvent>(escape).Key);
+
+        await workload.WriteInputAsync("[1;5R\x01"u8.ToArray());
+        foreach (var expected in "[1;5R")
+            Assert.AreEqual(expected.ToString(), TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Text);
+        Assert.IsFalse(workload.InputEvents.TryRead(out _), "Legacy raw ingress ignored Ctrl+A bytes.");
+    }
+
     private static void DeliverQueuedOutput(Hex1bAppWorkloadAdapter workload)
     {
         while (workload.TryReadOutput(out _)) { }
+    }
+
+    private static async Task ConfirmIngressAsync(bool raw, QueuedPresentation presentation, Hex1bAppWorkloadAdapter workload)
+    {
+        workload.EnterTuiMode();
+        if (raw)
+            DeliverQueuedOutput(workload);
+        else
+            await presentation.QueryDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WriteIngressAsync(raw, presentation, workload, "\x1b[?31u");
     }
 
     // Raw ingress can only order a reply against the query leaving the adapter's output queue.
@@ -650,7 +701,8 @@ public partial class PresentationRawInputTests
     public async Task WriteInputAsync_TimedOutStringAndCsiSequences_KeepDiscardingAcrossTimeouts()
     {
         var clock = new RawClock();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = clock };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = clock };
         var cases = new[]
         {
             // Oversize discard, then repeated timer expiry, then the payload remainder.
@@ -688,7 +740,8 @@ public partial class PresentationRawInputTests
     public async Task KittyIngress_OversizedSequenceRemainder_IsDiscardedUntilTermination(bool raw)
     {
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
@@ -735,12 +788,14 @@ public partial class PresentationRawInputTests
         var expectedText = new string('d', hundreds) + new string('a', (bodyLength + 1 - 4 * hundreds) / 3);
 
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
             EscapeSequenceTimeout = TimeSpan.Zero
         });
+        await ConfirmIngressAsync(raw, presentation, workload);
         foreach (var split in new[] { 1, length / 2, length - 1, Math.Min(4096, length - 1) })
         {
             await WriteIngressAsync(raw, presentation, workload, sequence[..split]);
@@ -763,7 +818,8 @@ public partial class PresentationRawInputTests
     public async Task KittyIngress_C1ControlStrings_AreFramedAtEveryByteSplit(bool raw)
     {
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
@@ -825,12 +881,14 @@ public partial class PresentationRawInputTests
     public async Task KittyIngress_FinishedPrivateMalformedAndOversizedCsi_AllowNextInput(bool raw)
     {
         await using var presentation = new QueuedPresentation();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = new RawClock() };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = new RawClock() };
         await using var terminal = new Hex1bTerminal(new Hex1bTerminalOptions
         {
             PresentationAdapter = presentation, WorkloadAdapter = workload,
             EscapeSequenceTimeout = TimeSpan.Zero
         });
+        await ConfirmIngressAsync(raw, presentation, workload);
         var chunks = new[]
         {
             "\x1b[?2026;2$y", "\x1b[?997;1n", "\x1b[97;1:9u",
@@ -852,13 +910,14 @@ public partial class PresentationRawInputTests
     public async Task WriteInputAsync_EscapeTimeoutAndStaleCallbacks_PreserveOrdering()
     {
         var clock = new RawClock();
-        using var workload = new Hex1bAppWorkloadAdapter { RawInputTimeProvider = clock };
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true })
+            { RawInputTimeProvider = clock };
         await workload.WriteInputAsync("\x1b"u8.ToArray());
-        await workload.WriteInputAsync("[97"u8.ToArray());
+        await workload.WriteInputAsync("[1;"u8.ToArray());
         clock.Fire(0);
         Assert.IsFalse(workload.InputEvents.TryRead(out _));
-        await workload.WriteInputAsync("u"u8.ToArray());
-        Assert.AreEqual(Hex1bKey.A, TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Key);
+        await workload.WriteInputAsync("5R"u8.ToArray());
+        AssertCtrlF3(await ReadAsync(workload.InputEvents));
         await workload.WriteInputAsync("\x1b"u8.ToArray());
         clock.FireLast();
         Assert.AreEqual(Hex1bKey.Escape, TestSeq.IsType<Hex1bKeyEvent>(await ReadAsync(workload.InputEvents)).Key);
@@ -881,7 +940,7 @@ public partial class PresentationRawInputTests
     [DataRow(true)]
     public async Task WriteInputAsync_BlockedPaste_CancellationAndDisposalUnblockWriter(bool dispose)
     {
-        using var workload = new Hex1bAppWorkloadAdapter();
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities { SupportsKittyKeyboard = true });
         await workload.WriteInputAsync("\x1b[200~"u8.ToArray());
         var paste = TestSeq.IsType<Hex1bPasteEvent>(await ReadAsync(workload.InputEvents)).Paste;
         for (var i = 0; i < 64; i++)

@@ -54,6 +54,7 @@ public sealed class ConsolePresentationAdapter :
     private readonly bool _preserveOPost;
     private readonly TimeSpan _kgpProbeTimeout;
     private readonly bool _kittyDa1Conclusive;
+    private bool _kittyKeyboardDetection = true;
     private readonly CancellationTokenSource _disposeCts = new();
     private ITerminalReflowProvider _reflowStrategy;
     private TerminalCapabilities _capabilities;
@@ -145,7 +146,8 @@ public sealed class ConsolePresentationAdapter :
     /// <see href="https://github.com/mitchdenny/hex1b/issues/455">#455</see>, a direct
     /// declaration is the highest-precedence source and pre-empts Sixel probing (no
     /// XTWINOPS or cell-size queries are sent, and the Sixel attribute of any DA1 reply is
-    /// ignored). DA1 itself is still sent because Kitty keyboard detection relies on it.
+    /// ignored). DA1 itself is still sent because Kitty keyboard detection relies on it,
+    /// unless that detection is disabled with <see cref="WithKittyKeyboard"/>.
     /// Use this when the hosting
     /// application already knows the upstream terminal's capabilities out of band (for
     /// example, from its own configuration) and wants to avoid the round trip.
@@ -165,6 +167,44 @@ public sealed class ConsolePresentationAdapter :
             SixelSupport = support,
             SixelCellMetrics = metrics
         };
+        return this;
+    }
+
+    /// <summary>
+    /// Enables or disables startup detection of the Kitty keyboard protocol.
+    /// </summary>
+    /// <param name="enable">
+    /// <see langword="true"/> (the default) to detect support; <see langword="false"/> to keep
+    /// legacy keyboard input even on terminals that support the protocol.
+    /// </param>
+    /// <returns>This adapter for fluent chaining.</returns>
+    /// <remarks>
+    /// <para>
+    /// Detection is the only source of <see cref="TerminalCapabilities.SupportsKittyKeyboard"/>
+    /// for this adapter. When it is enabled, the startup probe sends <c>CSI ? u</c> and a DA1
+    /// query within the existing probe deadline; a reply enables Kitty keyboard negotiation
+    /// for a hosted Hex1bApp. When it is disabled, no Kitty query is sent, DA1 is sent only
+    /// when Sixel discovery needs it, and the capability stays <see langword="false"/>.
+    /// </para>
+    /// <para>
+    /// Must be called before <see cref="EnterRawModeAsync"/> to take effect.
+    /// </para>
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// using Hex1b;
+    ///
+    /// var presentation = new ConsolePresentationAdapter().WithKittyKeyboard(false);
+    /// await using var terminal = Hex1bTerminal.CreateBuilder()
+    ///     .WithPresentation(presentation)
+    ///     .WithHex1bApp(ctx =&gt; ctx.Text("Legacy keyboard input"))
+    ///     .Build();
+    /// await terminal.RunAsync();
+    /// </code>
+    /// </example>
+    public ConsolePresentationAdapter WithKittyKeyboard(bool enable = true)
+    {
+        _kittyKeyboardDetection = enable;
         return this;
     }
 
@@ -463,8 +503,11 @@ public sealed class ConsolePresentationAdapter :
         // The Kitty query is always followed by DA1, which every terminal answers, so a
         // DA1 reply without a preceding Kitty reply can conclude "unsupported". DA1 is sent
         // even when Sixel support was declared; its Sixel attribute is then ignored.
-        _driver.Write(KittyKeyboardProbeQuery);
-        _driver.Write(Da1ProbeQuery);
+        var kittyProbe = _kittyKeyboardDetection;
+        if (kittyProbe)
+            _driver.Write(KittyKeyboardProbeQuery);
+        if (kittyProbe || sixelProbeNeeded)
+            _driver.Write(Da1ProbeQuery);
         if (sixelProbeNeeded)
         {
             _driver.Write(Csi16ProbeQuery);
@@ -476,7 +519,13 @@ public sealed class ConsolePresentationAdapter :
 
         var bufferedInput = new List<byte>();
         var readBuffer = new byte[256];
-        var probe = new ProbeState { SixelProbeNeeded = sixelProbeNeeded };
+        var probe = new ProbeState
+        {
+            SixelProbeNeeded = sixelProbeNeeded,
+            KittyProbeSent = kittyProbe,
+            KittyDone = !kittyProbe,
+            Da1Done = !kittyProbe && !sixelProbeNeeded,
+        };
 
         using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
         probeCts.CancelAfter(_kgpProbeTimeout);
@@ -582,7 +631,7 @@ public sealed class ConsolePresentationAdapter :
                 case (byte)'u':
                     // Kitty keyboard support reply (CSI ? flags u). Every valid reply belongs
                     // to the probe; the first one decides support. Malformed replies stay input.
-                    if (!TryParseKittyFlags(parameters[1..], out var flags))
+                    if (!probe.KittyProbeSent || !TryParseKittyFlags(parameters[1..], out var flags))
                         return false;
                     if (!probe.KittyDone)
                     {
@@ -742,6 +791,7 @@ public sealed class ConsolePresentationAdapter :
         public bool KgpDone;
         public int? MouseTracking;
         public int? MouseEncoding;
+        public bool KittyProbeSent;
         public bool KittyDone;
         public int? KittyFlags;
         public bool Da1Done;

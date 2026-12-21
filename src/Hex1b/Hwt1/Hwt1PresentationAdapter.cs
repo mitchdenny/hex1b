@@ -578,13 +578,7 @@ public sealed class Hwt1PresentationAdapter :
                 await SendInputAsync(Encoding.UTF8.GetBytes(text), linked.Token);
                 break;
             case "key":
-                var key = Hwt1Input.DecodeKey(command, terminal.InputModes.KittyKeyboardFlags);
-                if (IsReadOnly)
-                {
-                    await ReleaseHeldKeysAsync(linked.Token);
-                    break;
-                }
-                await HandleKeyAsync(key, terminal, linked.Token);
+                await HandleKeyAsync(command, terminal, linked.Token);
                 break;
             case "mouse":
                 var mouse = Hwt1Input.EncodeMouse(command, terminal);
@@ -613,52 +607,57 @@ public sealed class Hwt1PresentationAdapter :
             await _terminal!.SendInputAsync(input, cancellationToken);
     }
 
-    private async Task HandleKeyAsync(Hwt1Input.KeyCommand command, Hex1bTerminal terminal, CancellationToken cancellationToken)
+    private async Task HandleKeyAsync(JsonElement command, Hex1bTerminal terminal, CancellationToken cancellationToken)
     {
         await _keyGate.WaitAsync(cancellationToken);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            // Read-only may have been enabled while this key waited; never write it afterwards.
+            var modes = terminal.InputModes;
+            var key = Hwt1Input.DecodeKey(command, modes.KittyKeyboardFlags);
+            // Validate read-only commands too, but never forward them.
             if (IsReadOnly)
             {
                 await ReleaseHeldKeysCoreAsync(cancellationToken);
                 return;
             }
-            var modes = terminal.InputModes;
+            var reportsEvents = modes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportEventTypes);
             // Without event-type reporting the workload expects no releases for earlier presses.
-            if ((modes.KittyKeyboardFlags & 2) == 0)
+            if (!reportsEvents)
                 _heldKeys.Clear();
-            if (command.Event is not { } input)
+            if (key.Event is not { } input)
                 return;
             if (input.EventType == Hex1bKeyEventType.Release)
             {
                 // Only release presses this view delivered, using the identity reported at press time.
-                if (!_heldKeys.TryGetValue(command.HeldKey, out var press))
+                if (!_heldKeys.TryGetValue(key.HeldKey, out var press))
                     return;
                 var release = TerminalInputEncoder.EncodeKey(
                     press with { EventType = Hex1bKeyEventType.Release, Text = "", Modifiers = input.Modifiers }, modes);
                 if (release.Length > 0)
                     await SendInputAsync(Encoding.UTF8.GetBytes(release), cancellationToken);
-                _heldKeys.Remove(command.HeldKey);
+                _heldKeys.Remove(key.HeldKey);
                 _keyModifiers = input.Modifiers;
                 return;
             }
-            if (input.EventType == Hex1bKeyEventType.Repeat && !_heldKeys.ContainsKey(command.HeldKey))
+            if (input.EventType == Hex1bKeyEventType.Repeat && !_heldKeys.ContainsKey(key.HeldKey))
                 input = input with { EventType = Hex1bKeyEventType.Press };
-            var track = (modes.KittyKeyboardFlags & 2) != 0 && (input.Key != Hex1bKey.None || input.UnicodeKeyCode is not null);
+            var encoded = TerminalInputEncoder.EncodeKey(input, modes);
+            var track = encoded.Length > 0 && reportsEvents && key.ReportsEvents &&
+                (input.Key != Hex1bKey.None || input.UnicodeKeyCode is not null);
             // Never forward a press whose release could not be tracked, or the workload would see a stuck key.
-            if (track && _heldKeys.Count >= MaxHeldKeys && !_heldKeys.ContainsKey(command.HeldKey))
+            if (track && _heldKeys.Count >= MaxHeldKeys && !_heldKeys.ContainsKey(key.HeldKey))
                 throw new InvalidDataException($"HWT1 key exceeds the limit of {MaxHeldKeys} held keys.");
             terminal.ResetBrowserView(_view);
             InvalidatePresentation();
-            var encoded = TerminalInputEncoder.EncodeKey(input, modes);
             if (encoded.Length > 0)
+            {
                 await SendInputAsync(Encoding.UTF8.GetBytes(encoded), cancellationToken);
-            _keyModifiers = input.Modifiers;
-            if (track)
-                _heldKeys[command.HeldKey] = input with { EventType = Hex1bKeyEventType.Press };
+                _keyModifiers = input.Modifiers;
+                if (track)
+                    _heldKeys[key.HeldKey] = input with { EventType = Hex1bKeyEventType.Press };
+            }
         }
         finally
         {
@@ -688,7 +687,7 @@ public sealed class Hwt1PresentationAdapter :
         if (_heldKeys.Count == 0 || _terminal is not { } terminal)
             return;
         var modes = terminal.InputModes;
-        if ((modes.KittyKeyboardFlags & 2) == 0)
+        if (!modes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportEventTypes))
         {
             _heldKeys.Clear();
             return;

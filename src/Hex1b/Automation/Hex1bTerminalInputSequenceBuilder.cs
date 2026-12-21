@@ -107,6 +107,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
 
     /// <summary>Adds Super to the next key or mouse action.</summary>
     /// <returns>This builder.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Super, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalInputSequenceBuilder Super()
     {
         _pendingModifiers |= Hex1bModifiers.Super;
@@ -115,6 +116,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
 
     /// <summary>Adds Hyper to the next key or mouse action.</summary>
     /// <returns>This builder.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Hyper, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalInputSequenceBuilder Hyper()
     {
         _pendingModifiers |= Hex1bModifiers.Hyper;
@@ -123,6 +125,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
 
     /// <summary>Adds Meta to the next key or mouse action.</summary>
     /// <returns>This builder.</returns>
+    /// <remarks>Mouse reports to process workloads cannot encode Meta, so it applies only to in-process mouse events.</remarks>
     public Hex1bTerminalInputSequenceBuilder Meta()
     {
         _pendingModifiers |= Hex1bModifiers.Meta;
@@ -139,7 +142,8 @@ public sealed class Hex1bTerminalInputSequenceBuilder
     /// <remarks>
     /// Printable key defaults use a US-style mapping, independent of the host keyboard layout.
     /// Numeric keypad keys retain their digit or operator identity regardless of Shift.
-    /// Known shifted US symbols retain their shifted key identity, even for textless shortcuts.
+    /// Known shifted US symbols report their shifted key identity in Kitty alternate-key mode,
+    /// even for textless shortcuts.
     /// Process workloads encode keys using the terminal's current keyboard, cursor and keypad modes;
     /// in-process applications receive the original key event.
     /// </remarks>
@@ -148,10 +152,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
     public Hex1bTerminalInputSequenceBuilder Key(Hex1bKey key)
     {
         var text = GetDefaultTextForKey(key, _pendingModifiers);
-        _steps.Add(new KeyInputStep(key, text, _pendingModifiers)
-        {
-            ShiftedKeyCode = GetShiftedKeyCode(key, _pendingModifiers)
-        });
+        _steps.Add(new KeyInputStep(key, text, _pendingModifiers));
         _pendingModifiers = Hex1bModifiers.None;
         return this;
     }
@@ -171,10 +172,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
         // Combine with any pending modifiers
         var combinedModifiers = _pendingModifiers | modifiers;
         var text = GetDefaultTextForKey(key, combinedModifiers);
-        _steps.Add(new KeyInputStep(key, text, combinedModifiers)
-        {
-            ShiftedKeyCode = GetShiftedKeyCode(key, combinedModifiers)
-        });
+        _steps.Add(new KeyInputStep(key, text, combinedModifiers));
         _pendingModifiers = Hex1bModifiers.None;
         return this;
     }
@@ -182,17 +180,24 @@ public sealed class Hex1bTerminalInputSequenceBuilder
     /// <summary>Sends a key event with its event type and available keyboard metadata.</summary>
     /// <param name="keyEvent">The event to send. Pending modifiers are combined with its modifiers.</param>
     /// <returns>This builder.</returns>
-    /// <remarks>Wire encoding uses the workload's keyboard mode when the sequence runs.</remarks>
+    /// <remarks>
+    /// The event is sent as supplied, apart from pending modifiers. Unlike <see cref="Key(Hex1bKey)"/>,
+    /// no shifted key code is inferred in Kitty alternate-key mode.
+    /// Wire encoding uses the workload's keyboard mode when the sequence runs.
+    /// </remarks>
     /// <exception cref="ArgumentNullException">The event is null.</exception>
     public Hex1bTerminalInputSequenceBuilder Key(Hex1bKeyEvent keyEvent)
     {
         ArgumentNullException.ThrowIfNull(keyEvent);
-        _steps.Add(new KeyInputStep(keyEvent.Key, keyEvent.Text, keyEvent.Modifiers | _pendingModifiers)
+        var modifiers = keyEvent.Modifiers | _pendingModifiers;
+        _steps.Add(new KeyInputStep(keyEvent.Key, keyEvent.Text, modifiers)
         {
             EventType = keyEvent.EventType,
             UnicodeKeyCode = keyEvent.UnicodeKeyCode,
             ShiftedKeyCode = keyEvent.ShiftedKeyCode,
-            BaseLayoutKeyCode = keyEvent.BaseLayoutKeyCode
+            BaseLayoutKeyCode = keyEvent.BaseLayoutKeyCode,
+            SuppressShiftedKeyInference = keyEvent.ShiftedKeyCode is null &&
+                GetShiftedKeyCode(keyEvent.Key, modifiers) is not null
         });
         _pendingModifiers = Hex1bModifiers.None;
         return this;
@@ -202,7 +207,7 @@ public sealed class Hex1bTerminalInputSequenceBuilder
     /// Types text quickly (no delay between keystrokes).
     /// </summary>
     /// <remarks>
-    /// Uses the synthetic US key mapping where known, including shifted identities.
+    /// Uses the synthetic US key mapping where known, including shifted identities in Kitty alternate-key mode.
     /// Other Unicode scalars are text-only events with no inferred key or layout identity.
     /// Encoding uses the terminal's keyboard mode at execution time.
     /// </remarks>

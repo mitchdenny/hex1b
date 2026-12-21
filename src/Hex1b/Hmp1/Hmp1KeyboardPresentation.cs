@@ -48,7 +48,7 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
     private readonly KittyKeyboardMode _alternate = new();
     private bool _remoteAlternate;
     private Hmp1KeyboardOwnership _ownership;
-    private int _emittedFlags = -1;
+    private KittyKeyboardFlags? _emittedFlags;
     private bool _pushOrPopInBatch;
 
     internal Hmp1KeyboardPresentation(bool hostSupportsKeyboard)
@@ -60,7 +60,7 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
     internal Hmp1KeyboardOwnership Ownership => _ownership;
 
     /// <summary>The remote producer's active flags on its current screen.</summary>
-    internal int RemoteFlags => Active.Flags;
+    internal KittyKeyboardFlags RemoteFlags => Active.Flags;
 
     internal bool RemoteAlternate => _remoteAlternate;
 
@@ -108,7 +108,7 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
             // The presentation may have delivered any prefix of the batch.
             if (_pushOrPopInBatch)
                 _ownership = Hmp1KeyboardOwnership.Unknown;
-            _emittedFlags = -1;
+            _emittedFlags = null;
             throw;
         }
     }
@@ -126,7 +126,7 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
         var owned = _ownership == Hmp1KeyboardOwnership.Owned;
         if (_ownership != Hmp1KeyboardOwnership.Unknown)
             _ownership = Hmp1KeyboardOwnership.None;
-        _emittedFlags = -1;
+        _emittedFlags = null;
         if (!owned)
             return;
         try
@@ -206,7 +206,7 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
             WriteAscii("\x1b[<u");
             WriteAscii(FullResetReplacement);
             WriteAscii("\x1b[>0u");
-            _emittedFlags = 0;
+            _emittedFlags = KittyKeyboardFlags.None;
             _pushOrPopInBatch = true;
         }
         else
@@ -225,8 +225,8 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
         _emittedFlags = Active.Flags;
     }
 
-    private void WriteFlags(int flags) =>
-        WriteAscii(flags.ToString(CultureInfo.InvariantCulture));
+    private void WriteFlags(KittyKeyboardFlags flags) =>
+        WriteAscii(((int)flags).ToString(CultureInfo.InvariantCulture));
 
     private void WriteAscii(string text)
     {

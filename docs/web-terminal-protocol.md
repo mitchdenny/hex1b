@@ -882,12 +882,14 @@ browser's view of them, so a mode change in flight is safe.
 * Event types (flag 2): the server pairs a `release` with the press it
   forwarded for the same `code` (or `key` when `code` is empty). A release
   without a forwarded press is dropped; a `repeat` without one is sent as a
-  press. Each view tracks at most 256 held identities. A new identity at
+  press. A key command without `eventType` is accepted as a press but is not
+  tracked for release. Each view tracks at most 256 held identities. A new identity at
   capacity is rejected before writing (`InvalidDataException` on the server,
   the browser's input-error handler on the client); existing presses and repeats
   remain allowed, and a successful release frees capacity.
   Held presses are released when the view becomes read-only, the connection
-  closes, or the browser loses focus, and are forgotten when flag 2 is cleared.
+  closes, or the browser terminal or its window loses focus, and are forgotten
+  when flag 2 is cleared.
   Synthetic releases preserve the latest modifier and lock state; releasing a
   modifier clears its bit only after its last held side is released. Ownership
   and synthetic modifier state advance only after a successful write, so failed

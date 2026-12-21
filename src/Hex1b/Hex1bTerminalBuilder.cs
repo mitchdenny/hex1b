@@ -46,6 +46,7 @@ public sealed class Hex1bTerminalBuilder
     private TimeProvider? _timeProvider;
     private bool _enableMouse;
     private bool _preserveOPost;
+    private bool _kittyKeyboard = true;
     private bool _diagnosticsEnabled;
     private Diagnostics.Hex1bMetrics? _metrics;
     private Diagnostics.Hex1bMetricsOptions? _metricsOptions;
@@ -59,7 +60,8 @@ public sealed class Hex1bTerminalBuilder
     /// Creates a new terminal builder.
     /// </summary>
     public Hex1bTerminalBuilder()
-        : this(builder => new ConsolePresentationAdapter(enableMouse: builder._enableMouse, preserveOPost: builder._preserveOPost))
+        : this(builder => new ConsolePresentationAdapter(enableMouse: builder._enableMouse, preserveOPost: builder._preserveOPost)
+            .WithKittyKeyboard(builder._kittyKeyboard))
     {
     }
 
@@ -241,7 +243,8 @@ public sealed class Hex1bTerminalBuilder
                 return 0;
             };
 
-            return new Hex1bTerminalBuildContext(appWorkloadAdapter, runCallback);
+            return new Hex1bTerminalBuildContext(appWorkloadAdapter, runCallback,
+                drainOutputToEof: ReferenceEquals(appWorkloadAdapter, workloadAdapter));
         });
 
         return this;
@@ -297,7 +300,8 @@ public sealed class Hex1bTerminalBuilder
                 return 0;
             };
 
-            return new Hex1bTerminalBuildContext(appWorkloadAdapter, runCallback);
+            return new Hex1bTerminalBuildContext(appWorkloadAdapter, runCallback,
+                drainOutputToEof: ReferenceEquals(appWorkloadAdapter, workloadAdapter));
         });
 
         return this;
@@ -913,6 +917,44 @@ public sealed class Hex1bTerminalBuilder
         return this;
     }
 
+    /// <summary>
+    /// Enables or disables Kitty keyboard protocol detection for the default console presentation.
+    /// </summary>
+    /// <param name="enable">
+    /// <see langword="true"/> (the default) to detect support at startup; <see langword="false"/>
+    /// to keep legacy keyboard input even on terminals that support the protocol.
+    /// </param>
+    /// <returns>This builder instance for fluent chaining.</returns>
+    /// <remarks>
+    /// <para>
+    /// When the terminal reports support, a hosted Hex1bApp requests enhanced keyboard
+    /// reporting and restores the previous mode on exit. Disabling detection sends no Kitty
+    /// query and leaves <see cref="TerminalCapabilities.SupportsKittyKeyboard"/> false.
+    /// </para>
+    /// <para>
+    /// This setting applies only to the console presentation the builder creates by default.
+    /// For a presentation supplied with <see cref="WithPresentation"/>, configure
+    /// <see cref="ConsolePresentationAdapter.WithKittyKeyboard"/> or declare
+    /// <see cref="TerminalCapabilities.SupportsKittyKeyboard"/> on that presentation instead.
+    /// </para>
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// using Hex1b;
+    ///
+    /// await using var terminal = Hex1bTerminal.CreateBuilder()
+    ///     .WithKittyKeyboard(false)
+    ///     .WithHex1bApp(ctx =&gt; ctx.Text("Legacy keyboard input"))
+    ///     .Build();
+    /// await terminal.RunAsync();
+    /// </code>
+    /// </example>
+    public Hex1bTerminalBuilder WithKittyKeyboard(bool enable = true)
+    {
+        _kittyKeyboard = enable;
+        return this;
+    }
+
     // === Recording and Optimization ===
 
     /// <summary>
@@ -1069,10 +1111,11 @@ public sealed class Hex1bTerminalBuilder
             Func<CancellationToken, Task<int>> runCallback = async ct =>
             {
                 await runner.RunAsync(ct);
+                workloadAdapter.CompleteOutput();
                 return 0;
             };
 
-            return new Hex1bTerminalBuildContext(workloadAdapter, runCallback);
+            return new Hex1bTerminalBuildContext(workloadAdapter, runCallback, drainOutputToEof: true);
         });
 
         return this;
@@ -1537,6 +1580,7 @@ public sealed class Hex1bTerminalBuilder
 
         // Resolve workload
         Func<CancellationToken, Task<int>>? runCallback = null;
+        var drainOutputToEof = false;
         IHex1bTerminalWorkloadAdapter workload;
 
         if (_workloadFactory != null)
@@ -1545,6 +1589,7 @@ public sealed class Hex1bTerminalBuilder
             var context = _workloadFactory(presentation);
             workload = context.WorkloadAdapter;
             runCallback = context.RunCallback;
+            drainOutputToEof = context.DrainOutputToEof;
         }
         else if (_workloadAdapter != null)
         {
@@ -1566,6 +1611,7 @@ public sealed class Hex1bTerminalBuilder
             Height = _height,
             TimeProvider = _timeProvider ?? TimeProvider.System,
             RunCallback = runCallback,
+            DrainOutputToEof = drainOutputToEof,
             DeferStart = deferStart,
             ScrollbackCapacity = _scrollbackCapacity,
             ScrollbackCallback = _scrollbackCallback,

@@ -706,11 +706,11 @@ public sealed class Hmp1PresentationAdapter : ITerminalLifecycleAwarePresentatio
         }
         return sb.ToString();
 
-        static void AppendKeyboardStack(StringBuilder sb, int[] stack)
+        static void AppendKeyboardStack(StringBuilder sb, Input.KittyKeyboardFlags[] stack)
         {
             sb.Append("\x1b[<128u");
             foreach (var flags in stack)
-                sb.Append("\x1b[>").Append(flags.ToString(CultureInfo.InvariantCulture)).Append('u');
+                sb.Append("\x1b[>").Append(((int)flags).ToString(CultureInfo.InvariantCulture)).Append('u');
         }
     }
 

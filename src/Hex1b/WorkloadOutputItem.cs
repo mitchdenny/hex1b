@@ -56,5 +56,7 @@ public readonly record struct WorkloadOutputItem(
     /// Internal non-zero epoch when this item carries a Hex1bApp keyboard push/query.
     /// </summary>
     internal int KeyboardQueryEpoch { get; init; }
+
+    internal bool PopsAppKeyboard { get; init; }
 }
 

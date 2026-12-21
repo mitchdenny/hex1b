@@ -94,7 +94,7 @@ public class Hmp1KittyKeyboardTests
             Rewrite(presentation, "\x1b[?1049h\x1b[>2uX\x1b[?1049lY"));
         Assert.AreEqual("\x1b[<u\x1b[?47h\x1b[>2u", Rewrite(presentation, "\x1b[?47h"));
         Assert.IsTrue(presentation.RemoteAlternate);
-        Assert.AreEqual(2, presentation.RemoteFlags);
+        Assert.AreEqual(2, (int)presentation.RemoteFlags);
     }
 
     [TestMethod]
@@ -112,7 +112,7 @@ public class Hmp1KittyKeyboardTests
         Rewrite(presentation, "\x1b[>9u\x1b[?1049h\x1b[>2uA");
         Assert.AreEqual("\x1b[<u" + Reset + "\x1b[>0uB", Rewrite(presentation, "\u001bcB"));
         Assert.IsFalse(presentation.RemoteAlternate);
-        Assert.AreEqual(0, presentation.RemoteFlags);
+        Assert.AreEqual(0, (int)presentation.RemoteFlags);
         Assert.AreEqual(Hmp1KeyboardOwnership.Owned, presentation.Ownership);
     }
 
@@ -265,9 +265,9 @@ public class Hmp1KittyKeyboardTests
             TestContext.Current.CancellationToken);
         await WaitAsync(host, s => s.ContainsText("LIVE"), "legacy output");
         using var viewer = mirror.CreateSnapshot();
-        Assert.AreEqual(0, viewer.KittyKeyboardFlags);
+        Assert.AreEqual(0, (int)viewer.KittyKeyboardFlags);
         using var hostSnapshot = host.CreateSnapshot();
-        Assert.AreEqual(0, hostSnapshot.KittyKeyboardFlags);
+        Assert.AreEqual(0, (int)hostSnapshot.KittyKeyboardFlags);
     }
 
     [TestMethod]
@@ -320,7 +320,7 @@ public class Hmp1KittyKeyboardTests
         var screen = alternate ? "\x1b[?1049h" : string.Empty;
         workload.Emit(screen + "\x1b[>21u\x1b[?uDONE");
         Assert.AreEqual("\x1b[?21u", await workload.ReadInputAsync());
-        await WaitAsync(host, s => s.ContainsText("DONE") && s.KittyKeyboardFlags == 21, "modern output");
+        await WaitAsync(host, s => s.ContainsText("DONE") && (int)s.KittyKeyboardFlags == 21, "modern output");
         var legacyText = string.Concat((await legacyFrames).Select(f => Encoding.UTF8.GetString(f.Payload.Span)));
         Assert.DoesNotContain("\x1b[?u", legacyText);
         Assert.DoesNotContain("\x1b[>21u", legacyText);
@@ -348,7 +348,7 @@ public class Hmp1KittyKeyboardTests
         producer.ApplyTokens(AnsiTokenizer.Tokenize(commands.ToString()));
         using var expected = producer.CreateSnapshot();
         Assert.AreEqual(128, expected.MainKittyKeyboardStack.Length);
-        TestSeq.AreEqual(new[] { 6, 124 }, expected.AlternateKittyKeyboardStack);
+        TestSeq.AreEqual(new[] { 6, 124 }, expected.AlternateKittyKeyboardStack.Select(flags => (int)flags));
 
         var connection = await ConnectAsync(server);
         await using var handle = connection.Handle;
@@ -358,7 +358,7 @@ public class Hmp1KittyKeyboardTests
         await WaitAsync(mirror, s => s.ContainsText("JOINED"), "late join");
         using var actual = mirror.CreateSnapshot();
         Assert.IsTrue(actual.InAlternateScreen);
-        Assert.AreEqual(124, actual.KittyKeyboardFlags);
+        Assert.AreEqual(124, (int)actual.KittyKeyboardFlags);
         TestSeq.AreEqual(expected.MainKittyKeyboardStack, actual.MainKittyKeyboardStack);
         TestSeq.AreEqual(expected.AlternateKittyKeyboardStack, actual.AlternateKittyKeyboardStack);
     }
@@ -379,8 +379,8 @@ public class Hmp1KittyKeyboardTests
         await WaitAsync(mirror, s => s.ContainsText("LIVE"), "live stack commands");
         using var expected = producer.CreateSnapshot();
         using var actual = mirror.CreateSnapshot();
-        TestSeq.AreEqual(new[] { 7 }, expected.MainKittyKeyboardStack);
-        TestSeq.AreEqual(new[] { 2 }, expected.AlternateKittyKeyboardStack);
+        TestSeq.AreEqual(new[] { 7 }, expected.MainKittyKeyboardStack.Select(flags => (int)flags));
+        TestSeq.AreEqual(new[] { 2 }, expected.AlternateKittyKeyboardStack.Select(flags => (int)flags));
         TestSeq.AreEqual(expected.MainKittyKeyboardStack, actual.MainKittyKeyboardStack);
         TestSeq.AreEqual(expected.AlternateKittyKeyboardStack, actual.AlternateKittyKeyboardStack);
     }
@@ -399,7 +399,7 @@ public class Hmp1KittyKeyboardTests
         var automator = new Hex1bTerminalAutomator(mirror, Timeout);
 
         workload.Emit("\x1b[>1uREADY");
-        await WaitAsync(mirror, s => s.ContainsText("READY") && s.KittyKeyboardFlags == 1, "flags 1");
+        await WaitAsync(mirror, s => s.ContainsText("READY") && (int)s.KittyKeyboardFlags == 1, "flags 1");
         await automator.Ctrl().KeyAsync(Hex1bKey.A, TestContext.Current.CancellationToken);
         await automator.KeyAsync(Hex1bKey.B, TestContext.Current.CancellationToken);
         Assert.AreEqual("\x1b[97;5u", await workload.ReadInputAsync());
@@ -428,7 +428,7 @@ public class Hmp1KittyKeyboardTests
         await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
 
         workload.Emit("\x1b[>9uMAIN\x1b[?1049h\x1b[>2uALT");
-        await WaitAsync(host, s => s.ContainsText("ALT") && s.InAlternateScreen && s.KittyKeyboardFlags == 2, "remote alt");
+        await WaitAsync(host, s => s.ContainsText("ALT") && s.InAlternateScreen && (int)s.KittyKeyboardFlags == 2, "remote alt");
         AssertStacks(host, [16, 3], [4, 5, 2]);
 
         // The viewer replaces RIS with a reset that spares keyboard stacks, so no raw RIS
@@ -468,16 +468,16 @@ public class Hmp1KittyKeyboardTests
         await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
         await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Output, "\x1b[>2uLIVE"u8.ToArray(),
             TestContext.Current.CancellationToken);
-        await WaitAsync(host, s => s.ContainsText("LIVE") && s.InAlternateScreen && s.KittyKeyboardFlags == 2, "live on alt");
+        await WaitAsync(host, s => s.ContainsText("LIVE") && s.InAlternateScreen && (int)s.KittyKeyboardFlags == 2, "live on alt");
 
         await WriteSyncAsync(wire, "\x1b[?1049l\x1b[<128u\x1b[>3u\x1b[?1049h\x1b[<128u\x1b[>7uSECOND");
         await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Output, "!"u8.ToArray(), TestContext.Current.CancellationToken);
-        await WaitAsync(host, s => s.ContainsText("SECOND!") && s.KittyKeyboardFlags == 7, "resynced on alt");
+        await WaitAsync(host, s => s.ContainsText("SECOND!") && (int)s.KittyKeyboardFlags == 7, "resynced on alt");
         AssertStacks(host, [16, 3], [4, 5, 7]);
         using (var viewer = mirror.CreateSnapshot())
         {
-            TestSeq.AreEqual(new[] { 3 }, viewer.MainKittyKeyboardStack);
-            TestSeq.AreEqual(new[] { 7 }, viewer.AlternateKittyKeyboardStack);
+            TestSeq.AreEqual(new[] { 3 }, viewer.MainKittyKeyboardStack.Select(flags => (int)flags));
+            TestSeq.AreEqual(new[] { 7 }, viewer.AlternateKittyKeyboardStack.Select(flags => (int)flags));
         }
 
         await wire.DisposeAsync();
@@ -521,7 +521,7 @@ public class Hmp1KittyKeyboardTests
         var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
 
         workload.Emit("\x1b[>11uHERE");
-        await WaitAsync(host, s => s.ContainsText("HERE") && s.KittyKeyboardFlags == 11, "remote flags");
+        await WaitAsync(host, s => s.ContainsText("HERE") && (int)s.KittyKeyboardFlags == 11, "remote flags");
         AssertStacks(host, [16, 3, 11], [4, 5]);
         await mirror.DisposeAsync();
         await WaitAsync(host, s => s.MainKittyKeyboardStack.Length == 2, "owned entry popped");
@@ -560,7 +560,7 @@ public class Hmp1KittyKeyboardTests
         await AssertBlockedOnEntryAsync(mirror, hostPresentation);
         Assert.IsFalse(client.InitialReplay.IsCompleted, "Replay must not complete before raw-mode entry.");
         gate.SetResult();
-        await WaitAsync(host, s => s.ContainsText("SYNC") && s.KittyKeyboardFlags == 1, "replay after entry");
+        await WaitAsync(host, s => s.ContainsText("SYNC") && (int)s.KittyKeyboardFlags == 1, "replay after entry");
         Assert.IsFalse(hostPresentation.WroteBeforeEntry);
         AssertStacks(host, [16, 3, 1], [4, 5]);
     }
@@ -588,7 +588,7 @@ public class Hmp1KittyKeyboardTests
 
         await AssertBlockedOnEntryAsync(mirror, hostPresentation);
         gate.SetResult();
-        await WaitAsync(host, s => s.ContainsText("LIVE") && s.KittyKeyboardFlags == 1, "live output after entry");
+        await WaitAsync(host, s => s.ContainsText("LIVE") && (int)s.KittyKeyboardFlags == 1, "live output after entry");
         Assert.IsFalse(hostPresentation.WroteBeforeEntry);
         AssertStacks(host, [16, 3, 1], [4, 5]);
     }
@@ -608,7 +608,7 @@ public class Hmp1KittyKeyboardTests
         await using var hostScope = host;
         var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
         workload.Emit("\x1b[>11uHERE");
-        await WaitAsync(host, s => s.ContainsText("HERE") && s.KittyKeyboardFlags == 11, "remote flags");
+        await WaitAsync(host, s => s.ContainsText("HERE") && (int)s.KittyKeyboardFlags == 11, "remote flags");
         var popAttempts = FailPops(hostPresentation);
 
         var error = async
@@ -632,7 +632,7 @@ public class Hmp1KittyKeyboardTests
         await using var hostScope = host;
         await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
         workload.Emit("\x1b[>11uHERE");
-        await WaitAsync(host, s => s.ContainsText("HERE") && s.KittyKeyboardFlags == 11, "remote flags");
+        await WaitAsync(host, s => s.ContainsText("HERE") && (int)s.KittyKeyboardFlags == 11, "remote flags");
         var popAttempts = FailPops(hostPresentation);
 
         var error = await Assert.ThrowsAsync<AggregateException>(() => mirror.RunAsync(new CancellationToken(canceled: true)));
@@ -654,7 +654,7 @@ public class Hmp1KittyKeyboardTests
         await using var hostScope = host;
         var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
         workload.Emit("\x1b[>11uHERE");
-        await WaitAsync(host, s => s.ContainsText("HERE") && s.KittyKeyboardFlags == 11, "remote flags");
+        await WaitAsync(host, s => s.ContainsText("HERE") && (int)s.KittyKeyboardFlags == 11, "remote flags");
         var popAttempts = FailPops(hostPresentation);
 
         // Best effort on disconnect: the failure neither faults the output pump nor is lost.
@@ -731,8 +731,8 @@ public class Hmp1KittyKeyboardTests
     private static void AssertStacks(Hex1bTerminal host, int[] main, int[] alternate)
     {
         using var snapshot = host.CreateSnapshot();
-        TestSeq.AreEqual(main, snapshot.MainKittyKeyboardStack, "host main stack");
-        TestSeq.AreEqual(alternate, snapshot.AlternateKittyKeyboardStack, "host alternate stack");
+        TestSeq.AreEqual(main, snapshot.MainKittyKeyboardStack.Select(flags => (int)flags), "host main stack");
+        TestSeq.AreEqual(alternate, snapshot.AlternateKittyKeyboardStack.Select(flags => (int)flags), "host alternate stack");
     }
 
     private static Hex1bTerminal BuildHost(HostPresentation presentation)

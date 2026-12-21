@@ -203,8 +203,9 @@ public sealed class KeyStepBuilder
     /// <param name="description">Optional description for help and documentation.</param>
     /// <remarks>
     /// Runs independently of input routing. Repeats do not start duplicate callbacks.
-    /// The token is cancelled on release, focus/capture changes, or app shutdown.
-    /// Without enhanced release reporting, only ownership changes and shutdown cancel it.
+    /// The binding is inactive unless the input source confirms it reports key releases.
+    /// The token is cancelled on release, loss of release reporting, focus/capture changes,
+    /// or app shutdown.
     /// Call <see cref="InputBindingActionContext.Invalidate"/> after updating UI state.
     /// Callbacks must cooperate with cancellation; shutdown waits for their completion.
     /// Callback and cancellation-registration failures propagate from Hex1bApp.RunAsync.
@@ -233,7 +234,8 @@ public sealed class KeyStepBuilder
     public void OnHold(Func<InputBindingActionContext, CancellationToken, Task> handler, string? description = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        Action(context => context.StartKeyHold(handler), description);
+        if (_parent.IncludeHeldBindings)
+            Action(context => context.StartKeyHold(handler), description);
     }
 
     /// <summary>Runs a synchronous callback once, providing its held-key lifetime token.</summary>
@@ -243,7 +245,8 @@ public sealed class KeyStepBuilder
     public void OnHold(Action<InputBindingActionContext, CancellationToken> handler, string? description = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        OnHold((context, token) => { handler(context, token); return Task.CompletedTask; }, description);
+        if (_parent.IncludeHeldBindings)
+            OnHold((context, token) => { handler(context, token); return Task.CompletedTask; }, description);
     }
 
     private void CommitCurrentStep()
