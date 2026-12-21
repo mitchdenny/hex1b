@@ -24,7 +24,8 @@ internal static class Hwt1Input
     /// <summary>A decoded browser key command and the physical key that owns its press.</summary>
     /// <param name="Event">The key event, or null when the key has no encoding in the current mode.</param>
     /// <param name="HeldKey">The DOM code (or key when no code was reported) used to pair releases.</param>
-    internal readonly record struct KeyCommand(Hex1bKeyEvent? Event, string HeldKey);
+    /// <param name="ReportsEvents">Whether the browser supplied a key lifecycle event type.</param>
+    internal readonly record struct KeyCommand(Hex1bKeyEvent? Event, string HeldKey, bool ReportsEvents = false);
 
     /// <summary>
     /// Decodes an HWT1 key command. Without Kitty keyboard flags, the legacy fields and
@@ -33,7 +34,7 @@ internal static class Hwt1Input
     /// text has no unshifted identity without OS layout metadata, so it is reported
     /// as text without a key code rather than by guessing a case mapping.
     /// </summary>
-    internal static KeyCommand DecodeKey(JsonElement command, int kittyFlags)
+    internal static KeyCommand DecodeKey(JsonElement command, KittyKeyboardFlags kittyFlags)
     {
         var key = command.GetProperty("key").GetString() ?? throw new InvalidDataException("Missing key.");
         var code = "";
@@ -44,7 +45,8 @@ internal static class Hwt1Input
                 throw new InvalidDataException("Key code is too long.");
         }
         var eventType = Hex1bKeyEventType.Press;
-        if (command.TryGetProperty("eventType", out var eventTypeValue))
+        var reportsEvents = command.TryGetProperty("eventType", out var eventTypeValue);
+        if (reportsEvents)
             eventType = eventTypeValue.GetString() switch
             {
                 "press" => Hex1bKeyEventType.Press,
@@ -58,16 +60,14 @@ internal static class Hwt1Input
             (Flag(command, "numLock") ? Hex1bModifiers.NumLock : Hex1bModifiers.None);
         var heldKey = code.Length > 0 ? code : key;
         var namedKey = NamedKey(key);
-        var rune = SingleRune(key);
-        var extended = ExtendedIdentity(key, code);
         var unsidedModifier = key is "Shift" or "Control" or "Alt" or "Meta" or "OS";
-        if ((kittyFlags & 31) == 0)
+        if ((kittyFlags & KittyKeyboardFlags.All) == KittyKeyboardFlags.None)
         {
             // Legacy input keeps its original key set. Kitty-only keys or releases can still arrive
             // after the workload leaves Kitty mode; they have no legacy encoding.
             if (namedKey is null && key.Length != 1)
             {
-                if (extended is not null || unsidedModifier)
+                if (reportsEvents && (ExtendedIdentity(key, code) is not null || unsidedModifier || SingleRune(key) is not null))
                     return new(null, heldKey);
                 throw new InvalidDataException($"Unsupported key: {key}");
             }
@@ -77,6 +77,8 @@ internal static class Hwt1Input
             return new(new Hex1bKeyEvent(namedKey ?? Hex1bKey.None, key.Length == 1 ? key : "", legacyModifiers), heldKey);
         }
 
+        var rune = SingleRune(key);
+        var extended = ExtendedIdentity(key, code);
         if (namedKey is null && rune is null && extended is null)
         {
             // A modifier without a reported side has no Kitty identity; never guess one.
@@ -93,15 +95,15 @@ internal static class Hwt1Input
             {
                 EventType = eventType,
                 UnicodeKeyCode = identity,
-            }, heldKey);
+            }, heldKey, reportsEvents);
         }
         if (namedKey is { } named)
-            return new(new Hex1bKeyEvent(named, "", modifiers) { EventType = eventType }, heldKey);
+            return new(new Hex1bKeyEvent(named, "", modifiers) { EventType = eventType }, heldKey, reportsEvents);
 
         var value = rune!.Value;
         var shortcut = (modifiers & (Hex1bModifiers.Control | Hex1bModifiers.Alt | Hex1bModifiers.Super)) != 0;
         // Report-all mode always uses escape codes, so modified keys must not claim to produce text.
-        var text = Rune.IsControl(value) || (shortcut && (kittyFlags & 8) != 0) ? "" : key;
+        var text = Rune.IsControl(value) || (shortcut && kittyFlags.HasFlag(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes)) ? "" : key;
         var knownIdentity = !Rune.IsControl(value) && value.Value is not (>= 57344 and <= 63743) &&
             (modifiers & Hex1bModifiers.Shift) == 0 && !Rune.IsUpper(value);
         return new(new Hex1bKeyEvent(Hex1bKey.None, text, modifiers)
@@ -109,7 +111,7 @@ internal static class Hwt1Input
             EventType = eventType,
             UnicodeKeyCode = knownIdentity ? value.Value : null,
             BaseLayoutKeyCode = knownIdentity ? BaseLayoutKey(code) : null,
-        }, heldKey);
+        }, heldKey, reportsEvents);
     }
 
     private static Rune? SingleRune(string key)
@@ -237,7 +239,7 @@ internal static class Hwt1Input
     internal static string EncodeText(string text, Hex1bTerminal terminal)
     {
         var modes = terminal.InputModes;
-        if ((modes.KittyKeyboardFlags & 8) == 0 || text.Length == 0)
+        if (!modes.KittyKeyboardFlags.HasFlag(KittyKeyboardFlags.ReportAllKeysAsEscapeCodes) || text.Length == 0)
             return text;
         foreach (var rune in text.EnumerateRunes())
             if (Rune.IsControl(rune))

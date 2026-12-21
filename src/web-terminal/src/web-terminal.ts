@@ -1187,12 +1187,16 @@ export class WebTerminal implements WebTerminalHandle {
       try { this.#releaseKey(id, inputModifiers(event)); }
       catch (error) { this.#actionFailed(error); }
     }, { ...options, capture: true });
+    const releaseOnFocusLoss = () => {
+      try { this.#releaseHeldKeys(); }
+      catch (error) { this.#actionFailed(error); }
+    };
+    window.addEventListener("blur", releaseOnFocusLoss, options);
     this.element.addEventListener("focusout", event => {
       // Keys released while focus is elsewhere never deliver keyup here; end them now.
       const next = (event as FocusEvent).relatedTarget;
       if (next && this.element.contains(next as Node)) return;
-      try { this.#releaseHeldKeys(); }
-      catch (error) { this.#actionFailed(error); }
+      releaseOnFocusLoss();
     }, options);
     input.addEventListener("paste", event => {
       if (event.defaultPrevented || !this.#connected || !event.clipboardData) return;
@@ -1214,7 +1218,7 @@ export class WebTerminal implements WebTerminalHandle {
         if (compositionCommit) {
           this.#dispatchInput({ type: "text", text: compositionCommit });
           // A late composition input event repeats this commit; ordinary input of the same text does not.
-          this.#compositionEcho = compositionCommit;
+          if (this.#kittyFlags & 31) this.#compositionEcho = compositionCommit;
         }
         compositionCommit = null;
         input.value = "";
@@ -1226,7 +1230,7 @@ export class WebTerminal implements WebTerminalHandle {
       clearTimeout(this.#compositionTimer);
       const echo = this.#compositionEcho;
       this.#compositionEcho = null;
-      if (echo !== null && inputEvent?.data === echo &&
+      if ((this.#kittyFlags & 31) && echo !== null && inputEvent?.data === echo &&
           (inputEvent.inputType === "insertFromComposition" || inputEvent.inputType === "insertCompositionText")) {
         input.value = "";
         return;

@@ -51,6 +51,25 @@ public class Hwt1KittyKeyboardTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Key_LegacyBrowserPayload_PreservesBytesAndDoesNotClaimReleaseOwnership(bool muxed)
+    {
+        await using var harness = await Harness.CreateAsync(muxed);
+        var ct = TestContext.Current.CancellationToken;
+        var escape = """{"type":"key","key":"Escape","ctrl":false,"alt":false,"shift":false}"""u8.ToArray();
+        await harness.View.HandleMessageAsync(escape, ct);
+        await harness.ExpectAsync("\x1b");
+
+        harness.Apply("\x1b[>10u");
+        await harness.View.HandleMessageAsync(escape, ct);
+        await harness.ExpectAsync("\x1b[27u");
+        Assert.AreEqual(0, harness.View.HeldKeyCount);
+        await harness.KeyAsync("Escape", "Escape", "release");
+        await harness.AssertNoMoreInputAsync();
+    }
+
+    [TestMethod]
     [DataRow("""{"type":"key","key":"Bogus"}""")]
     [DataRow("""{"type":"key","key":"Clear"}""")]
     public async Task Key_LegacyMode_UnknownKeysStillRejected(string json)
@@ -59,6 +78,41 @@ public class Hwt1KittyKeyboardTests
 
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             harness.View.HandleMessageAsync(Encoding.UTF8.GetBytes(json), TestContext.Current.CancellationToken));
+        await harness.AssertNoMoreInputAsync();
+    }
+
+    [TestMethod]
+    public async Task Key_KittyScalarRacesModeDrop_IsDiscarded()
+    {
+        await using var harness = await Harness.CreateAsync(muxed: false);
+        harness.Apply("\x1b[>10u");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Workload.BeforeWrite = async (data, _) =>
+        {
+            if (!data.Span.SequenceEqual("\x1b[97u"u8))
+                return;
+            entered.TrySetResult();
+            await finish.Task;
+        };
+        var first = harness.KeyAsync("a", "KeyA");
+        Task queued;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            queued = harness.KeyAsync("🙂", "", "repeat");
+            Assert.IsFalse(queued.IsCompleted);
+            harness.Apply("\x1b[<u");
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
+        await first;
+        await queued;
+        await harness.KeyAsync("🙂", "", "release");
+        await harness.KeyAsync("Enter", "Enter");
+        await harness.ExpectAsync("\x1b[97u\r");
         await harness.AssertNoMoreInputAsync();
     }
 
@@ -316,7 +370,7 @@ public class Hwt1KittyKeyboardTests
 
         var a = harness.KeyAsync("a", "KeyA");
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        // B passes the message-level read-only check and queues behind A's write.
+        // B queues behind A's write while the view is still writable.
         var b = harness.KeyAsync("b", "KeyB");
         Assert.IsFalse(b.IsCompleted);
         harness.View.IsReadOnly = true;

@@ -39,14 +39,21 @@ for (const flags of [undefined, 0, 96]) {
     const { terminal, input, sent } = await kitty(t, flags);
     emit(terminal.element, "keydown", { key: "Enter", code: "Enter" });
     emit(terminal.element, "keydown", { key: "F13", code: "F13" });
+    emit(window, "blur");
     emit(terminal.element, "keyup", { key: "Enter", code: "Enter" });
     const meta = emit(terminal.element, "keydown", { key: "k", code: "KeyK", metaKey: true });
+    const altGr = emit(terminal.element, "keydown", { key: "@", code: "KeyQ", ctrlKey: true, altKey: true, altGraph: true });
+    const dead = emit(terminal.element, "keydown", { key: "Dead", code: "Quote" });
+    const ime = emit(terminal.element, "keydown", { key: "Process", code: "KeyA" });
+    const reserved = emit(terminal.element, "keydown", { key: "t", code: "KeyT", ctrlKey: true });
     input.value = "x";
     emit(input, "input", { data: "x", inputType: "insertText" });
-    assert.equal(meta.defaultPrevented, false, "Meta shortcuts stay with the browser");
+    emit(input, "paste", { clipboardData: { getData: () => "pasted" } });
+    for (const event of [meta, altGr, dead, ime, reserved]) assert.equal(event.defaultPrevented, false, event.key);
     assert.deepEqual(await sent(), [
       { type: "key", key: "Enter", ctrl: false, alt: false, shift: false },
-      { type: "input", text: "x" }
+      { type: "input", text: "x" },
+      { type: "paste", text: "pasted" }
     ]);
   });
 }
@@ -152,7 +159,7 @@ test("Held-key limit rejects new presses before sending, allows existing keys, a
   assert.equal(errors.length, 2);
 });
 
-for (const cleanup of ["focusout", "read-only"]) {
+for (const cleanup of ["focusout", "window blur", "read-only"]) {
   test(`Synthetic releases preserve other held Shift sides and lock state on ${cleanup}`, async t => {
     const { terminal, sent } = await kitty(t, 10);
     emit(terminal.element, "keydown", { key: "x", code: "KeyX", capsLock: true, numLock: true });
@@ -161,6 +168,7 @@ for (const cleanup of ["focusout", "read-only"]) {
     emit(terminal.element, "keydown", { key: "Shift", code: "ShiftRight",
       shiftKey: true, capsLock: true, numLock: true });
     if (cleanup === "read-only") terminal.setReadOnly(true);
+    else if (cleanup === "window blur") emit(window, "blur");
     else emit(terminal.element, "focusout", { relatedTarget: null });
     assert.deepEqual((await sent()).slice(3), [
       key("x", "KeyX", "release", { shift: true, capsLock: true, numLock: true }),
@@ -253,6 +261,16 @@ test("A composition commit is sent once, while later same-value typing is still 
   assert.deepEqual(view.worker.commands.filter(command => command.type === "input"), [
     { type: "input", text: "日本" }, { type: "input", text: "日本" }, { type: "input", text: "語" }
   ]);
+});
+
+test("A legacy frame preserves the pre-Kitty late composition input path", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { input, sent } = await kitty(t, undefined);
+  emit(input, "compositionstart");
+  emit(input, "compositionend", { data: "語" });
+  t.mock.timers.tick(1);
+  emit(input, "input", { data: "語", inputType: "insertFromComposition" });
+  assert.deepEqual(await sent(), [{ type: "input", text: "語" }, { type: "input", text: "語" }]);
 });
 
 test("Paste remains a paste command under report-all", async t => {
