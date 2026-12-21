@@ -2,8 +2,8 @@ using Hex1b;
 using Hex1b.Input;
 
 // Diagnostic sample for enhanced (Kitty protocol) keyboard input.
-// Press/repeat details come from InputBindingActionContext.KeyEvent; holding Space
-// shows whether the terminal reports releases.
+// Press/repeat details come from InputBindingActionContext.KeyEvent. Holding Space
+// shows whether the terminal confirms release reporting: OnHold is inactive otherwise.
 var lastEvent = "None yet";
 var pressAndRepeatEvents = 0;
 var heldTicks = 0;
@@ -17,7 +17,7 @@ await using var terminal = Hex1bTerminal.CreateBuilder()
             root.Text("Kitty keyboard protocol diagnostics"),
             root.Text(""),
             root.Text("Press A, S, D or an arrow key, with or without modifiers. Hold one to see repeats."),
-            root.Text("Hold Space: the meter stops on release. On legacy hosts it keeps filling."),
+            root.Text("Hold Space: the meter fills until release. Legacy hosts cannot report releases, so it stays idle."),
             root.Text(""),
             root.Text($"Last event: {lastEvent}"),
             root.Text($"Press/repeat events: {pressAndRepeatEvents}"),

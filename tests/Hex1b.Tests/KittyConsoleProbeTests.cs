@@ -636,6 +636,27 @@ public class KittyConsoleProbeTests
     }
 
     [TestMethod]
+    [DataRow(true, DisplayName = "Sixel declared")]
+    [DataRow(false, DisplayName = "Sixel probed")]
+    public async Task EnterRawModeAsync_DetectionDisabled_SendsNoKittyQueryAndLeavesReplyAsInput(bool sixelDeclared)
+    {
+        using var driver = new FakeConsoleDriver("\x1b[?1ux");
+        var adapter = new ConsolePresentationAdapter(driver, kgpProbeTimeout: ShortProbe).WithKittyKeyboard(false);
+        if (sixelDeclared)
+            adapter.WithSixelSupport(SixelPresentationSupport.None);
+        await using var _ = adapter;
+        await adapter.EnterRawModeAsync(TestContext.Current.CancellationToken);
+        var input = await DrainPrefetchedAsync(adapter);
+
+        var written = driver.WrittenText;
+        Assert.DoesNotContain("\x1b[?u", written);
+        Assert.AreEqual(!sixelDeclared, written.Contains("\x1b[c", StringComparison.Ordinal),
+            "Without Kitty detection, DA1 is sent only for Sixel discovery, as before.");
+        Assert.IsFalse(adapter.Capabilities.SupportsKittyKeyboard);
+        Assert.AreEqual("\x1b[?1ux", input);
+    }
+
+    [TestMethod]
     public async Task EnterRawModeAsync_UnsupportedHost_FallsBackWithinDefaultDeadline()
     {
         using var driver = new FakeConsoleDriver();
@@ -783,6 +804,22 @@ public class KittyConsoleProbeTests
     }
 
     [TestMethod]
+    public async Task App_KittyCapableHost_DetectionDisabled_NeverPushesOrPops()
+    {
+        await using var host = new KittyConsoleHost { KittyDetection = false };
+        await RunAppAsync(host, async (app, _) =>
+        {
+            await WaitForAsync(() => host.Written.Contains("\x1b[?1049h", StringComparison.Ordinal), "tui entered");
+            Assert.IsNull(app.InputSourceReportsKeyReleases);
+        });
+
+        Assert.IsFalse(host.Adapter.Capabilities.SupportsKittyKeyboard);
+        Assert.DoesNotContain("\x1b[?u", host.Written);
+        Assert.AreEqual(0, host.Pushes);
+        Assert.AreEqual(0, host.Pops);
+    }
+
+    [TestMethod]
     public async Task App_ConsoleHost_CancellationPopsBeforeLeavingAlternateScreen()
     {
         await using var host = new KittyConsoleHost();
@@ -908,8 +945,10 @@ public class KittyConsoleProbeTests
         public int? EffectiveFlags { get; init; } = 31;
         public bool FailPush { get; init; }
 
+        public bool KittyDetection { get; init; } = true;
+
         public ConsolePresentationAdapter Adapter => _adapter ??= new ConsolePresentationAdapter(
-            this, kittyDa1Conclusive: Da1Conclusive);
+            this, kittyDa1Conclusive: Da1Conclusive).WithKittyKeyboard(KittyDetection);
 
         public int Pushes { get; private set; }
         public int Pops { get; private set; }
