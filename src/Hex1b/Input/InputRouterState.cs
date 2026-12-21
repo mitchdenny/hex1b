@@ -11,16 +11,21 @@ public sealed class InputRouterState
     private readonly HashSet<KeyHold> _liveHolds = [];
     private readonly Dictionary<FocusRing, Action> _holdFocusHandlers = [];
     private TaskCompletionSource<Exception> _holdFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _hasStartedKeyHolds;
 
     private readonly List<TerminalWidgetHandle> _terminalKeyOwners = [];
+    private volatile bool _hasTerminalKeyOwners;
     private readonly object _modifierLock = new();
     private readonly HashSet<int> _pressedModifierKeys = [];
     private int _lastKnownModifiers = -1;
     private readonly object _releaseReportingLock = new();
-    private bool? _sourceReportsReleases;
+    private int _sourceReleaseCapability;
     private int _releaseReportingEpoch;
 
     internal Task<Exception> HoldFailure => _holdFailure.Task;
+    internal bool HasStartedKeyHolds => _hasStartedKeyHolds;
+    internal bool ReportsKeyReleases => Volatile.Read(ref _sourceReleaseCapability) == 1;
+    internal bool HasTerminalKeyOwners => _hasTerminalKeyOwners;
 
     /// <summary>
     /// Whether the input source reports key releases, or <see langword="null"/> when unknown.
@@ -35,19 +40,25 @@ public sealed class InputRouterState
     /// </remarks>
     internal bool? SourceReportsReleases
     {
-        get
+        get => Volatile.Read(ref _sourceReleaseCapability) switch
         {
-            lock (_releaseReportingLock)
-                return _sourceReportsReleases;
-        }
+            1 => true,
+            -1 => false,
+            _ => null
+        };
         set
         {
-            lock (_releaseReportingLock)
+            lock (_holdLock)
             {
-                if (_sourceReportsReleases == value)
-                    return;
-                _sourceReportsReleases = value;
-                _releaseReportingEpoch++;
+                lock (_releaseReportingLock)
+                {
+                    if (SourceReportsReleases == value)
+                        return;
+                    _releaseReportingEpoch++;
+                    Volatile.Write(ref _sourceReleaseCapability, value is true ? 1 : value is false ? -1 : 0);
+                }
+                if (value != true)
+                    CancelKeyHolds();
             }
         }
     }
@@ -66,7 +77,7 @@ public sealed class InputRouterState
     internal bool IsLiveOwnershipEpoch(int epoch)
     {
         lock (_releaseReportingLock)
-            return _sourceReportsReleases == true && epoch == _releaseReportingEpoch;
+            return ReportsKeyReleases && epoch == _releaseReportingEpoch;
     }
 
     /// <summary>The best-known modifier and lock state, including successful cleanup releases.</summary>
@@ -84,7 +95,8 @@ public sealed class InputRouterState
         lock (_modifierLock)
         {
             _lastKnownModifiers = (int)keyEvent.Modifiers;
-            _pressedModifierKeys.RemoveWhere(code => (ModifierForKey(code) & keyEvent.Modifiers) == 0);
+            if (_pressedModifierKeys.Count != 0)
+                RemoveInactiveModifiers(keyEvent.Modifiers);
             if (keyEvent.UnicodeKeyCode is { } code && ModifierForKey(code) != Hex1bModifiers.None)
             {
                 if (keyEvent.EventType == Hex1bKeyEventType.Release)
@@ -94,6 +106,9 @@ public sealed class InputRouterState
             }
         }
     }
+
+    private void RemoveInactiveModifiers(Hex1bModifiers modifiers)
+        => _pressedModifierKeys.RemoveWhere(code => (ModifierForKey(code) & modifiers) == 0);
 
     // Kitty functional-key definitions; lock keys are toggles, not held modifier bits.
     private static Hex1bModifiers ModifierForKey(int? code) => code switch
@@ -152,9 +167,10 @@ public sealed class InputRouterState
     {
         lock (_terminalKeyOwners)
         {
-            _terminalKeyOwners.RemoveAll(owner => owner != handle && !owner.HasAnyForwardedKeys);
+            _terminalKeyOwners.RemoveAll(owner => owner != handle && !owner.HasForwardedKeysForOpenRecipients);
             if (!_terminalKeyOwners.Contains(handle))
                 _terminalKeyOwners.Add(handle);
+            _hasTerminalKeyOwners = true;
         }
     }
 
@@ -171,8 +187,7 @@ public sealed class InputRouterState
         var delivered = false;
         foreach (var owner in owners)
             delivered |= await owner.ReleaseForwardedKeyAsync(release, cancellationToken).ConfigureAwait(false);
-        lock (_terminalKeyOwners)
-            _terminalKeyOwners.RemoveAll(owner => !owner.HasAnyForwardedKeys);
+        PruneTerminalKeyOwners();
         return delivered;
     }
 
@@ -209,18 +224,29 @@ public sealed class InputRouterState
             }
         }
 
-        lock (_terminalKeyOwners)
-            _terminalKeyOwners.RemoveAll(owner => !owner.HasAnyForwardedKeys);
+        PruneTerminalKeyOwners();
         if (failures is [var single])
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(single);
         if (failures != null)
             throw new AggregateException(failures);
     }
 
+    private void PruneTerminalKeyOwners()
+    {
+        lock (_terminalKeyOwners)
+        {
+            _terminalKeyOwners.RemoveAll(owner => !owner.HasAnyForwardedKeys);
+            _hasTerminalKeyOwners = _terminalKeyOwners.Count != 0;
+        }
+    }
+
     internal void BeginKeyHolds()
     {
         lock (_holdLock)
+        {
             _holdFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _hasStartedKeyHolds = false;
+        }
     }
 
     internal static (Hex1bKey Key, int? Code) KeyIdentity(Hex1bKeyEvent keyEvent)
@@ -235,6 +261,8 @@ public sealed class InputRouterState
 
         lock (_holdLock)
         {
+            if (!ReportsKeyReleases)
+                return;
             var key = KeyIdentity(keyEvent);
             if (_holds.ContainsKey(key))
                 return;
@@ -247,6 +275,7 @@ public sealed class InputRouterState
             var hold = new KeyHold(focusRing, context.CancellationToken, _holdFailure);
             _holds.Add(key, hold);
             _liveHolds.Add(hold);
+            _hasStartedKeyHolds = true;
             hold.Completion = RunHoldAsync(hold, context, handler);
         }
     }

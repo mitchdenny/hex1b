@@ -609,7 +609,9 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
 
                 var timeUntilTimer = _animationTimer.GetTimeUntilNextDue();
                 animationWakeTimer.Change(timeUntilTimer ?? Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-                var completedTask = await Task.WhenAny(inputWaitTask, frameWaitTask, timerWaitTask, shutdownTask, _inputRouterState.HoldFailure);
+                var completedTask = _inputRouterState.HasStartedKeyHolds
+                    ? await Task.WhenAny(inputWaitTask, frameWaitTask, timerWaitTask, shutdownTask, _inputRouterState.HoldFailure)
+                    : await Task.WhenAny(inputWaitTask, frameWaitTask, timerWaitTask, shutdownTask);
 
                 if (_inputRouterState.HoldFailure.IsCompleted)
                     throw new InvalidOperationException("A held-key input handler failed.", await _inputRouterState.HoldFailure);
@@ -796,6 +798,9 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
 
     private async Task<Exception?> ReleaseEmbeddedKeysAsync()
     {
+        if (!_inputRouterState.HasTerminalKeyOwners)
+            return null;
+
         // Embedded children can outlive the app; release keys they still hold, but never let a
         // stalled child block shutdown indefinitely. A timeout is reported as a failure.
         using var timeout = new CancellationTokenSource(EmbeddedKeyReleaseTimeout);

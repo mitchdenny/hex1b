@@ -16,6 +16,7 @@ public sealed class InputBindingActionContext
     private readonly InputRouterState? _routerState;
 
     /// <summary>Gets the key event that triggered this binding, including repeat and layout metadata.</summary>
+    /// <value>The triggering key event, or <see langword="null"/> for non-key contexts.</value>
     public Hex1bKeyEvent? KeyEvent { get; }
 
     /// <summary>Gets the application's program-status reporting service.</summary>

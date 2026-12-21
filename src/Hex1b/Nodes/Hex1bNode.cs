@@ -362,9 +362,9 @@ public abstract class Hex1bNode
     /// Builds the complete set of bindings for this node.
     /// Called during input routing to get the trie for this node's layer.
     /// </summary>
-    internal InputBindingsBuilder BuildBindings()
+    internal InputBindingsBuilder BuildBindings(bool includeHeldBindings = true)
     {
-        var builder = new InputBindingsBuilder();
+        var builder = new InputBindingsBuilder { IncludeHeldBindings = includeHeldBindings };
         ConfigureDefaultBindings(builder);
         BindingsConfigurator?.Invoke(builder);
         return builder;
