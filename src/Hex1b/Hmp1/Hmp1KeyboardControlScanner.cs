@@ -8,11 +8,12 @@ namespace Hex1b;
 /// Incomplete escape and CSI sequences are held across calls. String controls
 /// (OSC, DCS, APC, PM, SOS) are passed through without classifying their
 /// contents. CSI sequences longer than <see cref="MaxCsiLength"/> are passed
-/// through unclassified. 8-bit C1 introducers are not recognized.
+/// through unclassified. C1 string controls are treated as opaque; Kitty
+/// keyboard controls themselves use the 7-bit CSI introducer.
 /// </remarks>
 internal sealed class Hmp1KeyboardControlScanner
 {
-    internal const int MaxCsiLength = 256;
+    internal const int MaxCsiLength = Hmp1OutputProjection.MaximumHeaderBytes;
 
     private const byte Esc = 0x1B;
     private const byte Can = 0x18;
@@ -23,10 +24,12 @@ internal sealed class Hmp1KeyboardControlScanner
     private readonly List<byte> _pending = [];
     private State _state;
     private bool _osc;
-    private bool _stringC2;
+    private int _utf8Remaining;
+    private byte _previous;
 
     /// <summary>Whether bytes are currently held back awaiting completion.</summary>
     public bool HasPending => _pending.Count > 0;
+    internal bool HasOpenPassthroughControl => _state is State.String or State.StringEscape or State.CsiOverflow;
 
     /// <summary>Discards held bytes and returns to ground state.</summary>
     public void Reset()
@@ -34,7 +37,14 @@ internal sealed class Hmp1KeyboardControlScanner
         _pending.Clear();
         _state = State.Ground;
         _osc = false;
-        _stringC2 = false;
+        _utf8Remaining = 0;
+        _previous = 0;
+    }
+
+    internal void Finish(IHmp1KeyboardControlSink sink)
+    {
+        EmitPendingText(sink);
+        Reset();
     }
 
     public void Process(ReadOnlySpan<byte> data, IHmp1KeyboardControlSink sink)
@@ -43,6 +53,16 @@ internal sealed class Hmp1KeyboardControlScanner
         for (var i = 0; i < data.Length; i++)
         {
             var b = data[i];
+            var continuation = _utf8Remaining > 0 && b is >= 0x80 and <= 0xBF;
+            var c1Control = !continuation || _previous == 0xC2;
+            _utf8Remaining = continuation ? _utf8Remaining - 1 : b switch
+            {
+                >= 0xC2 and <= 0xDF => 1,
+                >= 0xE0 and <= 0xEF => 2,
+                >= 0xF0 and <= 0xF4 => 3,
+                _ => 0,
+            };
+            _previous = b;
             switch (_state)
             {
                 case State.Ground:
@@ -50,6 +70,11 @@ internal sealed class Hmp1KeyboardControlScanner
                     {
                         Flush(data, run, i, sink);
                         BeginEscape();
+                    }
+                    else if (c1Control && b is 0x90 or 0x98 or 0x9D or 0x9E or 0x9F)
+                    {
+                        _state = State.String;
+                        _osc = b == 0x9D;
                     }
                     break;
 
@@ -65,7 +90,6 @@ internal sealed class Hmp1KeyboardControlScanner
                         EmitPendingText(sink);
                         _state = State.String;
                         _osc = b == (byte)']';
-                        _stringC2 = false;
                         run = i + 1;
                     }
                     else if (b == (byte)'c')
@@ -136,39 +160,17 @@ internal sealed class Hmp1KeyboardControlScanner
                     break;
 
                 case State.String:
-                    if (b == Esc)
-                    {
-                        Flush(data, run, i, sink);
-                        _pending.Clear();
-                        _pending.Add(Esc);
-                        _state = State.StringEscape;
-                    }
-                    else if ((b == 0x07 && _osc) || b is Can or Sub || (_stringC2 && b == 0x9C))
-                    {
-                        _state = State.Ground;
-                    }
-                    _stringC2 = b == 0xC2;
-                    break;
-
                 case State.StringEscape:
-                    if (b == (byte)'\\')
-                    {
-                        _pending.Add(b);
-                        EmitPendingText(sink);
+                    if ((_state == State.StringEscape && b == (byte)'\\') ||
+                        (b == 0x07 && _osc) || b is Can or Sub || (c1Control && b == 0x9C))
                         _state = State.Ground;
-                        run = i + 1;
-                    }
                     else
-                    {
-                        // ESC inside a string aborts it and begins a new escape.
-                        _state = State.Escape;
-                        i--;
-                    }
+                        _state = b == Esc ? State.StringEscape : State.String;
                     break;
             }
         }
 
-        if (_state is State.Ground or State.String or State.CsiOverflow)
+        if (_state is State.Ground or State.String or State.StringEscape or State.CsiOverflow)
             Flush(data, run, data.Length, sink);
     }
 

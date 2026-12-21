@@ -142,12 +142,14 @@ public static class Hmp1BuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        builder.SetWorkloadFactory(_ =>
+        builder.SetWorkloadFactory(presentation =>
         {
             var adapter = new Hmp1WorkloadAdapter(options);
             Func<CancellationToken, Task<int>> runCallback = async ct =>
             {
-                await adapter.ConnectAsync(ct);
+                // RunWorkloadAsync waits for raw-mode entry, including console detection.
+                await adapter.ConnectForPresentationAsync(ct, presentation?.Capabilities.SupportsKittyKeyboard == true &&
+                    Hmp1WorkloadAdapter.IsBytePresentation(presentation));
 
                 // Use the adapter's TCS-backed DisconnectedTask instead of
                 // subscribing to an event — keeps this internal wait

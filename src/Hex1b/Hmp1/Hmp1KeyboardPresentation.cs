@@ -50,6 +50,8 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
     private Hmp1KeyboardOwnership _ownership;
     private KittyKeyboardFlags? _emittedFlags;
     private bool _pushOrPopInBatch;
+    private bool _hostMayHaveOpenControl;
+    private bool _hostWriteInterrupted;
 
     internal Hmp1KeyboardPresentation(bool hostSupportsKeyboard)
     {
@@ -85,7 +87,8 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
             _alternate.Reset();
             _remoteAlternate = false;
         }
-        var output = Rewrite(data.Span);
+        var abortOpenControl = stateSync && (_hostMayHaveOpenControl || _hostWriteInterrupted);
+        var output = Rewrite(data.Span, abortOpenControl);
         if (output.IsEmpty)
             return;
         try
@@ -102,12 +105,16 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
         try
         {
             await presentation.WriteOutputAsync(output, ct).ConfigureAwait(false);
+            _hostMayHaveOpenControl = _scanner.HasOpenPassthroughControl;
+            if (abortOpenControl)
+                _hostWriteInterrupted = false;
         }
         catch
         {
             // The presentation may have delivered any prefix of the batch.
             if (_pushOrPopInBatch)
                 _ownership = Hmp1KeyboardOwnership.Unknown;
+            _hostWriteInterrupted = true;
             _emittedFlags = null;
             throw;
         }
@@ -123,6 +130,9 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
         _main.Reset();
         _alternate.Reset();
         _remoteAlternate = false;
+        var abortOpenControl = _hostMayHaveOpenControl || _hostWriteInterrupted;
+        _hostMayHaveOpenControl = false;
+        _hostWriteInterrupted = false;
         var owned = _ownership == Hmp1KeyboardOwnership.Owned;
         if (_ownership != Hmp1KeyboardOwnership.Unknown)
             _ownership = Hmp1KeyboardOwnership.None;
@@ -131,7 +141,9 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
             return;
         try
         {
-            await presentation.WriteOutputAsync("\x1b[<u"u8.ToArray(), ct).ConfigureAwait(false);
+            // Incomplete string/overflow controls can otherwise consume the pop.
+            await presentation.WriteOutputAsync(
+                abortOpenControl ? "\x18\x1b[<u"u8.ToArray() : "\x1b[<u"u8.ToArray(), ct).ConfigureAwait(false);
         }
         catch
         {
@@ -140,12 +152,14 @@ internal sealed class Hmp1KeyboardPresentation : IHmp1KeyboardControlSink
         }
     }
 
-    internal ReadOnlyMemory<byte> Rewrite(ReadOnlySpan<byte> data)
+    internal ReadOnlyMemory<byte> Rewrite(ReadOnlySpan<byte> data, bool abortOpenControl = false)
     {
         _output.ResetWrittenCount();
         _pushOrPopInBatch = false;
+        if (abortOpenControl)
+            WriteAscii("\x18");
         if (data.IsEmpty)
-            return ReadOnlyMemory<byte>.Empty;
+            return _output.WrittenSpan.ToArray();
         if (Managing && _ownership == Hmp1KeyboardOwnership.None)
         {
             WriteAscii("\x1b[>");

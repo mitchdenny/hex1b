@@ -684,7 +684,8 @@ to the low seven bits); excessive pops empty the stack.
   viewer, modern or legacy, on either screen.
 - A modern peer's `Output` keeps the push/pop/set controls. A legacy peer's copy has
   them removed by a fragment-safe stripper that runs continuously, so a legacy
-  peer that joins later starts in phase.
+  peer that joins later starts in phase. Other output, including `CSI u` and
+  `CSI 1 u` cursor restores, is preserved even when split across frames.
 - A modern peer's `StateSync` starts with a stack replay prefix:
   `CSI ? 1049 l`, `CSI < 128 u`, then one push per main-stack entry, oldest
   first. If the alternate screen is active or its stack is non-empty, this
@@ -694,7 +695,14 @@ to the low seven bits); excessive pops empty the stack.
 
 **Viewer (client).**
 
-- A viewer with keyboard support tracks the remote stacks itself and does not
+- The `WithHmp1Client` builder path offers Kitty keyboard presentation only
+  after raw-mode entry confirms that the byte presentation supports it.
+  `WithKittyKeyboard(false)` keeps the default console in legacy mode even
+  on a compatible terminal. When supplying a `ConsolePresentationAdapter`
+  explicitly, set the opt-out on that adapter. Connections opened directly
+  with `Hmp1WorkloadAdapter.ConnectAsync` have no host declaration and request
+  legacy mode. A server must not select a capability the viewer did not offer.
+- A viewer that negotiated Kitty keyboard presentation tracks the remote stacks itself and does not
   forward remote controls to its physical host. It pushes one owned host entry on
   first output and keeps that entry's flags equal to the remote active screen's
   flags with `CSI = flags u`, synchronised before text and at the end of each
@@ -706,13 +714,16 @@ to the low seven bits); excessive pops empty the stack.
 - No remote byte, whether live output or a `StateSync` replay, reaches the host
   before the host's raw-mode entry, including any capability probe, completes.
   Keyboard support is read only after entry.
-- If the physical host lacks Kitty keyboard support, the viewer removes keyboard
-  controls and forwards everything else, including RIS, unchanged.
+- In legacy mode, the viewer removes keyboard controls and forwards everything
+  else, including RIS, unchanged. It does not push an entry even when its host
+  supports Kitty (for example, when connecting to an older producer).
+- The viewer's own placeholder/reconnect reset uses the bounded replacement
+  on a Kitty-capable host, even if the new connection is legacy.
 - Input from the viewer's host is encoded using the remote active flags, so
   modified keys reach the producer in the protocol that the remote application
   requested.
 
-**RIS.** On a host with keyboard support, the viewer never forwards a remote RIS
+**RIS.** With Kitty keyboard presentation negotiated, the viewer never forwards a remote RIS
 (`ESC c`), because that would also clear host stack entries that predate the
 viewer. Instead it:
 
@@ -740,6 +751,8 @@ that full RIS would reset.
 - When a connection ends while the terminal keeps running, the pop is best
   effort: a failure does not stop output, and is reported once by the
   terminal's later cleanup.
+- Before replay or a final pop, the viewer cancels an unfinished control that
+  could otherwise consume its cleanup bytes.
 
 **Limitations.**
 
@@ -750,6 +763,10 @@ that full RIS would reset.
   entry, and the pop cannot restore it.
 - After detach, the host remains on whichever screen the remote application
   last selected.
+- A forced process termination cannot run cleanup. If you know the viewer's
+  entry is still on top, run `printf '\e[<u'` on the affected screen to pop
+  it. If ownership is uncertain, don't pop blindly; use `reset` for broader
+  terminal recovery. It does not restore an unobservable prior keyboard stack.
 - 8-bit C1 introducers are not recognised as keyboard controls.
 - A legacy viewer receives stripped output but no keyboard re-encoding. An
   older producer cannot replay stacks to a newer viewer, so the newer viewer

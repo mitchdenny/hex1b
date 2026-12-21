@@ -6,4 +6,4 @@ internal readonly record struct Hmp1WorkloadOutput(
     Hmp1KgpAnimationState? AnimationState = null, bool IsStateSync = false,
     Hmp1ActivityState? ActivityState = null, Hmp1WorkloadAdapter? Source = null,
     Hmp1ScrollbackState? ScrollbackState = null, Hmp1CommandMarkState? CommandMarkState = null,
-    TerminalProgramStatusSnapshot? ProgramStatusState = null);
+    TerminalProgramStatusSnapshot? ProgramStatusState = null, bool HasLocalReset = false);

@@ -34,7 +34,7 @@ public sealed partial class Hex1bTerminal
     private async Task ApplyHmp1ReplayAsync(
         ReadOnlyMemory<byte> bytes, Hmp1TerminalState? state, Hmp1ActivityState? activity,
         Hmp1ScrollbackState? scrollback, Hmp1CommandMarkState? commands,
-        TerminalProgramStatusSnapshot? programStatus, CancellationToken ct)
+        TerminalProgramStatusSnapshot? programStatus, Hmp1WorkloadAdapter? source, bool hasLocalReset, CancellationToken ct)
     {
         if (activity is null)
             throw new InvalidDataException("StateSync requires an activity checkpoint.");
@@ -76,7 +76,7 @@ public sealed partial class Hex1bTerminal
         {
             var started = Stopwatch.GetTimestamp();
             if (UsesHmp1KeyboardPresentation)
-                await WriteHmp1PresentationAsync(bytes, stateSync: true, ct).ConfigureAwait(false);
+                await WriteHmp1PresentationAsync(bytes, stateSync: true, source, hasLocalReset, ct).ConfigureAwait(false);
             else
                 await _presentation.WriteOutputAsync(bytes, ct).ConfigureAwait(false);
             _metrics.TerminalRawPassthroughDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
@@ -188,7 +188,7 @@ public sealed partial class Hex1bTerminal
             ObjectDisposedException.ThrowIf(_disposed, this);
             var filteredBytes = AnsiTokenUtf8Serializer.Serialize(filtered);
             if (UsesHmp1KeyboardPresentation)
-                await WriteHmp1PresentationAsync(filteredBytes, stateSync: true, ct).ConfigureAwait(false);
+                await WriteHmp1PresentationAsync(filteredBytes, stateSync: true, source, hasLocalReset, ct).ConfigureAwait(false);
             else
                 await _presentation.WriteOutputAsync(filteredBytes, ct).ConfigureAwait(false);
             _metrics.TerminalOutputBytes.Record(filteredBytes.Length);

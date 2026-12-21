@@ -50,16 +50,16 @@ public class Hmp1KittyKeyboardTests
     [TestMethod]
     public void Stripper_FragmentedControls_RemovesOnlyKeyboardControls()
     {
-        const string input = "A\x1b[>1u\x1b]2;x[>1u\x07\x1b[?25hB\x1b[?u\x1b[=7;3u\x1b[<9u\x1b[?1049h\u001bcC\x1b[5u";
-        const string expected = "A\x1b]2;x[>1u\x07\x1b[?25hB\x1b[?1049h\u001bcC\x1b[5u";
-        Assert.AreEqual(expected, Encoding.ASCII.GetString(
-            Hmp1KeyboardControlStripper.StripComplete(Encoding.ASCII.GetBytes(input)).Span));
-        var bytes = Encoding.ASCII.GetBytes(input);
+        const string input = "A\x1b[>1u\x1b]2;x\x1b[>1u\x07\u0090d\x1b[=0u\u009c\x1b[?25hB\x1b[?u\x1b[=7;3u\x1b[<9u\x1b[?1049h\u001bcC\x1b[u\x1b[1u";
+        const string expected = "A\x1b]2;x\x1b[>1u\x07\u0090d\x1b[=0u\u009c\x1b[?25hB\x1b[?1049h\u001bcC\x1b[u\x1b[1u";
+        Assert.AreEqual(expected, Encoding.UTF8.GetString(
+            Hmp1KeyboardControlStripper.StripComplete(Encoding.UTF8.GetBytes(input)).Span));
+        var bytes = Encoding.UTF8.GetBytes(input);
         for (var split = 1; split < bytes.Length; split++)
         {
             var stripper = new Hmp1KeyboardControlStripper();
-            var output = Encoding.ASCII.GetString(stripper.Process(bytes.AsMemory(0, split)).Span) +
-                Encoding.ASCII.GetString(stripper.Process(bytes.AsMemory(split)).Span);
+            var output = Encoding.UTF8.GetString(stripper.Process(bytes.AsMemory(0, split)).ToArray()
+                .Concat(stripper.Process(bytes.AsMemory(split)).ToArray()).ToArray());
             Assert.AreEqual(expected, output, $"split at {split}");
             Assert.IsFalse(stripper.HasPending);
         }
@@ -163,7 +163,24 @@ public class Hmp1KittyKeyboardTests
         host.Fail = false;
         await presentation.WriteAsync(host, "C"u8.ToArray(), stateSync: false, CancellationToken.None);
         await presentation.CompleteAsync(host);
-        TestSeq.AreEqual(new[] { "\x1b[>0uA", "\x1b[=7uC", "\x1b[<u" }, host.Writes);
+        TestSeq.AreEqual(new[] { "\x1b[>0uA", "\x1b[=7uC", "\x18\x1b[<u" }, host.Writes);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Presentation_UnterminatedString_CancelsBeforeDetachOrReplay(bool replay)
+    {
+        var presentation = new Hmp1KeyboardPresentation(hostSupportsKeyboard: true);
+        var host = new RecordingPresentation();
+        await presentation.WriteAsync(host, "\x1b]0;title"u8.ToArray(), stateSync: false, CancellationToken.None);
+        if (replay)
+        {
+            await presentation.WriteAsync(host, "\x1b[?1049lSYNC"u8.ToArray(), stateSync: true, CancellationToken.None);
+            Assert.AreEqual("\x18\x1b[<u\x1b[?1049l\x1b[>0uSYNC", host.Writes[^1]);
+        }
+        await presentation.CompleteAsync(host);
+        Assert.AreEqual(replay ? "\x1b[<u" : "\x18\x1b[<u", host.Writes[^1]);
     }
 
     [TestMethod]
@@ -250,7 +267,7 @@ public class Hmp1KittyKeyboardTests
         var streams = CreateStreams();
         await using var wire = streams.Server;
         await using var client = Hmp1TestHelpers.NewClient(streams.Client);
-        var connecting = client.ConnectAsync(TestContext.Current.CancellationToken);
+        var connecting = client.ConnectForPresentationAsync(TestContext.Current.CancellationToken, requestKittyKeyboard: true);
         var clientHello = await Hmp1Protocol.ReadFrameAsync(wire, TestContext.Current.CancellationToken);
         Assert.AreEqual(1, Hmp1Protocol.ParseClientHello(clientHello!.Value.Payload).KittyKeyboardVersion);
         await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "legacy", null, [], TestContext.Current.CancellationToken);
@@ -271,17 +288,75 @@ public class Hmp1KittyKeyboardTests
     }
 
     [TestMethod]
-    public async Task Handshake_UnsupportedServerVersion_IsRejected()
+    [DataRow(2, true)]
+    [DataRow(1, false)]
+    public async Task Handshake_UnsupportedOrUnrequestedServerVersion_IsRejected(int version, bool request)
     {
         var streams = CreateStreams();
         await using var wire = streams.Server;
         await using var client = Hmp1TestHelpers.NewClient(streams.Client);
-        var connecting = client.ConnectAsync(TestContext.Current.CancellationToken);
-        await Hmp1Protocol.ReadFrameAsync(wire, TestContext.Current.CancellationToken);
+        var connecting = request
+            ? client.ConnectForPresentationAsync(TestContext.Current.CancellationToken, requestKittyKeyboard: true)
+            : client.ConnectAsync(TestContext.Current.CancellationToken);
+        var hello = await Hmp1Protocol.ReadFrameAsync(wire, TestContext.Current.CancellationToken);
+        using var json = JsonDocument.Parse(hello!.Value.Payload);
+        Assert.AreEqual(request, json.RootElement.TryGetProperty("kittyKeyboardVersion", out _));
+        var selectedHello = $$"""{"kittyKeyboardVersion":{{version}},"version":1,"width":40,"height":12,"peerId":"future","peers":[]}""";
         await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Hello,
-            """{"kittyKeyboardVersion":2,"version":1,"width":40,"height":12,"peerId":"future","peers":[]}"""u8.ToArray(),
+            Encoding.UTF8.GetBytes(selectedHello),
             TestContext.Current.CancellationToken);
         await Assert.ThrowsAsync<InvalidDataException>(() => connecting.WaitAsync(Timeout, TestContext.Current.CancellationToken));
+    }
+
+    [TestMethod]
+    [DataRow(true, true, true)]
+    [DataRow(true, false, false)]
+    [DataRow(false, true, false)]
+    public async Task Handshake_ConsoleDetectionAndOptOut_ControlClientHello(bool detect, bool supports, bool expected)
+    {
+        using var ct = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        ct.CancelAfter(Timeout);
+        var streams = CreateStreams();
+        await using var wire = streams.Server;
+        using var driver = new FakeConsoleDriver(supports ? "\x1b[?0u\x1b[?1;2c" : "\x1b[?1;2c");
+        var console = new ConsolePresentationAdapter(driver, kgpProbeTimeout: TimeSpan.FromMilliseconds(100))
+            .WithKittyKeyboard(detect);
+        await using var mirror = Hex1bTerminal.CreateBuilder().WithHmp1Stream(streams.Client)
+            .WithPresentation(console).Build();
+
+        var running = mirror.RunAsync(ct.Token);
+        var hello = await Hmp1Protocol.ReadFrameAsync(wire, ct.Token);
+        using var json = JsonDocument.Parse(hello!.Value.Payload);
+        Assert.AreEqual(expected, json.RootElement.TryGetProperty("kittyKeyboardVersion", out var version));
+        if (expected)
+            Assert.AreEqual(1, version.GetInt32());
+        Assert.AreEqual(detect, driver.WrittenText.Contains("\x1b[?u", StringComparison.Ordinal));
+        await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "server", null, [], ct.Token, kittyKeyboard: expected);
+        await WriteSyncAsync(wire, "READY");
+        await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Exit, ReadOnlyMemory<byte>.Empty, ct.Token);
+        await running.WaitAsync(ct.Token);
+    }
+
+    [TestMethod]
+    public async Task Output_LegacyProducerEof_PreservesIncompleteNonKeyboardBytes()
+    {
+        using var ct = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        ct.CancelAfter(Timeout);
+        var streams = CreateStreams();
+        await using var wire = streams.Server;
+        await using var client = Hmp1TestHelpers.NewClient(streams.Client);
+        var connecting = client.ConnectAsync(ct.Token);
+        await Hmp1Protocol.ReadFrameAsync(wire, ct.Token);
+        await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "legacy", null, [], ct.Token);
+        await WriteSyncAsync(wire, "READY");
+        await connecting;
+        await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Output, "\x1b["u8.ToArray(), ct.Token);
+        await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Output, "1u\x1b["u8.ToArray(), ct.Token);
+        await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Exit, ReadOnlyMemory<byte>.Empty, ct.Token);
+        using var output = new MemoryStream();
+        while (await client.ReadOutputAsync(ct.Token) is { IsEmpty: false } bytes)
+            output.Write(bytes.Span);
+        Assert.AreEqual("READY\x1b[1u\x1b[", Encoding.UTF8.GetString(output.ToArray()));
     }
 
     // ---- Producer authority ----
@@ -318,12 +393,22 @@ public class Hmp1KittyKeyboardTests
         var legacyFrames = ReadFramesUntilAsync(legacyWire, Hmp1FrameType.Output, "DONE");
 
         var screen = alternate ? "\x1b[?1049h" : string.Empty;
-        workload.Emit(screen + "\x1b[>21u\x1b[?uDONE");
+        workload.Emit(screen + "\x1b[>21");
+        workload.Emit("u\x1b[?");
+        workload.Emit(filtered ? "uDONE" : "u\x1b[");
+        if (!filtered)
+        {
+            workload.Emit("u\x1b[1");
+            workload.Emit("uDONE");
+        }
         Assert.AreEqual("\x1b[?21u", await workload.ReadInputAsync());
         await WaitAsync(host, s => s.ContainsText("DONE") && (int)s.KittyKeyboardFlags == 21, "modern output");
-        var legacyText = string.Concat((await legacyFrames).Select(f => Encoding.UTF8.GetString(f.Payload.Span)));
+        var legacyText = string.Concat((await legacyFrames).Where(f => f.Type == Hmp1FrameType.Output)
+            .Select(f => Encoding.UTF8.GetString(f.Payload.Span)));
         Assert.DoesNotContain("\x1b[?u", legacyText);
         Assert.DoesNotContain("\x1b[>21u", legacyText);
+        if (!filtered)
+            Assert.AreEqual(screen + "\x1b[u\x1b[1uDONE", legacyText);
 
         hostPresentation.SendInput("barrier");
         Assert.AreEqual("barrier", await workload.ReadInputAsync());
@@ -450,12 +535,44 @@ public class Hmp1KittyKeyboardTests
     }
 
     [TestMethod]
+    public async Task Host_ReconnectThroughPlaceholder_PreservesStacksWhenTheNewConnectionIsLegacy()
+    {
+        var (server, producer, workload, handle, client, hostPresentation, host) = await AttachFailingHostAsync();
+        await using var serverScope = server;
+        await using var producerScope = producer;
+        await using var handleScope = handle;
+        await using var hostScope = host;
+        var placeholder = new QueryWorkload();
+#pragma warning disable HEX1B002 // Placeholder workload API is experimental.
+        var switching = new PlaceholderWorkloadAdapter(client, placeholder, PlaceholderResumePolicy.OnDisconnect);
+#pragma warning restore HEX1B002
+        await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(switching).WithPresentation(hostPresentation).Build();
+
+        workload.Emit("\x1b[>11uMODERN");
+        await WaitAsync(host, s => s.ContainsText("MODERN"), "modern output");
+        AssertStacks(host, [16, 3, 11], [4, 5]);
+
+        await handle.DisposeAsync();
+        placeholder.Emit("PLACEHOLDER");
+        await WaitAsync(host, s => s.ContainsText("PLACEHOLDER"), "placeholder after disconnect");
+        AssertStacks(host, [16, 3], [4, 5]);
+
+        var legacy = await ConnectAsync(server, requestKittyKeyboard: false);
+        await using var legacyHandle = legacy.Handle;
+        await switching.ReplacePrimaryAsync(legacy.Client, TestContext.Current.CancellationToken);
+        workload.Emit("\x1b[>7uLEGACY");
+        await WaitAsync(host, s => s.ContainsText("LEGACY"), "replacement connection");
+        AssertStacks(host, [16, 3], [4, 5]);
+        Assert.AreEqual(0, hostPresentation.RisCount, "Local resets must not erase the host's stacks.");
+    }
+
+    [TestMethod]
     public async Task Host_ResyncWhileOnAlternate_KeepsSingleOwnedEntry()
     {
         var streams = CreateStreams();
         await using var wire = streams.Server;
         await using var client = Hmp1TestHelpers.NewClient(streams.Client);
-        var connecting = client.ConnectAsync(TestContext.Current.CancellationToken);
+        var connecting = client.ConnectForPresentationAsync(TestContext.Current.CancellationToken, requestKittyKeyboard: true);
         await Hmp1Protocol.ReadFrameAsync(wire, TestContext.Current.CancellationToken);
         await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "modern", null, [], TestContext.Current.CancellationToken,
             kittyKeyboard: true);
@@ -494,12 +611,13 @@ public class Hmp1KittyKeyboardTests
             .WithPresentation(server).WithDimensions(40, 12).Build();
         await using var hostPresentation = new HostPresentation(supportsKeyboard: false);
         await using var host = await BuildSeededHostAsync(hostPresentation);
-        var connection = await ConnectAsync(server);
+        var connection = await ConnectAsync(server, requestKittyKeyboard: false);
         await using var handle = connection.Handle;
         await using var client = connection.Client;
         await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
 
         workload.Emit("\x1b[>9u\x1b[?1049h\x1b[>2u\x1b[?uALT");
+        Assert.IsFalse(client.KittyKeyboardNegotiated);
         await WaitAsync(host, s => s.ContainsText("ALT") && s.InAlternateScreen, "remote alt");
         AssertStacks(host, [16, 3], [4, 5]);
         Assert.AreEqual("\x1b[?2u", await workload.ReadInputAsync());
@@ -538,7 +656,7 @@ public class Hmp1KittyKeyboardTests
         var streams = CreateStreams();
         await using var wire = streams.Server;
         await using var client = Hmp1TestHelpers.NewClient(streams.Client);
-        var connecting = client.ConnectAsync(TestContext.Current.CancellationToken);
+        var connecting = client.ConnectForPresentationAsync(TestContext.Current.CancellationToken, requestKittyKeyboard: true);
         await Hmp1Protocol.ReadFrameAsync(wire, TestContext.Current.CancellationToken);
         await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "modern", null, [], TestContext.Current.CancellationToken,
             kittyKeyboard: true);
@@ -566,7 +684,7 @@ public class Hmp1KittyKeyboardTests
     }
 
     [TestMethod]
-    public async Task Output_HostProbePending_WaitsForEntryThenPushesOwnedEntry()
+    public async Task Output_PlaceholderHostProbePending_WaitsForEntryWithoutOwningAnEntry()
     {
         // A placeholder stands in before a remote connection, so its live output takes the
         // HMP1 presentation path without a preceding StateSync replay.
@@ -575,7 +693,7 @@ public class Hmp1KittyKeyboardTests
 #pragma warning disable HEX1B002 // Placeholder workload API is experimental.
         var workload = new PlaceholderWorkloadAdapter(primary, placeholder, PlaceholderResumePolicy.OnDisconnect);
 #pragma warning restore HEX1B002
-        placeholder.Emit("\x1b[>1uLIVE");
+        placeholder.Emit("LIVE");
 
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var hostPresentation = new HostPresentation(supportsKeyboard: false)
@@ -588,9 +706,9 @@ public class Hmp1KittyKeyboardTests
 
         await AssertBlockedOnEntryAsync(mirror, hostPresentation);
         gate.SetResult();
-        await WaitAsync(host, s => s.ContainsText("LIVE") && (int)s.KittyKeyboardFlags == 1, "live output after entry");
+        await WaitAsync(host, s => s.ContainsText("LIVE"), "live output after entry");
         Assert.IsFalse(hostPresentation.WroteBeforeEntry);
-        AssertStacks(host, [16, 3, 1], [4, 5]);
+        AssertStacks(host, [16, 3], [4, 5]);
     }
 
     // ---- Restoration failures ----
@@ -642,6 +760,25 @@ public class Hmp1KittyKeyboardTests
         Assert.AreEqual(1, hostPresentation.ExitRawModeCount);
         await mirror.DisposeAsync();
         Assert.AreEqual(1, popAttempts(), "A failed pop leaves ownership unknown and is never retried.");
+    }
+
+    [TestMethod]
+    public async Task Lifecycle_RunCancellation_RestoresOwnedEntry()
+    {
+        var (server, producer, workload, handle, client, hostPresentation, host) = await AttachFailingHostAsync();
+        await using var serverScope = server;
+        await using var producerScope = producer;
+        await using var handleScope = handle;
+        await using var clientScope = client;
+        await using var hostScope = host;
+        await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithPresentation(hostPresentation).Build();
+        workload.Emit("\x1b[>11uHERE");
+        await WaitAsync(host, s => s.ContainsText("HERE") && (int)s.KittyKeyboardFlags == 11, "remote flags");
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => mirror.RunAsync(new CancellationToken(canceled: true)));
+        await mirror.OutputPumpCompletion.WaitAsync(Timeout);
+        AssertStacks(host, [16, 3], [4, 5]);
+        Assert.AreEqual(1, hostPresentation.ExitRawModeCount);
     }
 
     [TestMethod]
@@ -796,12 +933,13 @@ public class Hmp1KittyKeyboardTests
             new DuplexStream(toClient.Reader.AsStream(), toServer.Writer.AsStream()));
     }
 
-    private static async Task<(Hmp1ClientHandle Handle, Hmp1WorkloadAdapter Client)> ConnectAsync(Hmp1PresentationAdapter server)
+    private static async Task<(Hmp1ClientHandle Handle, Hmp1WorkloadAdapter Client)> ConnectAsync(
+        Hmp1PresentationAdapter server, bool requestKittyKeyboard = true)
     {
         var streams = CreateStreams();
         var client = Hmp1TestHelpers.NewClient(streams.Client);
         var accepting = server.AddClient(streams.Server, TestContext.Current.CancellationToken);
-        await client.ConnectAsync(TestContext.Current.CancellationToken).WaitAsync(Timeout);
+        await client.ConnectForPresentationAsync(TestContext.Current.CancellationToken, requestKittyKeyboard).WaitAsync(Timeout);
         return (await accepting.WaitAsync(Timeout), client);
     }
 

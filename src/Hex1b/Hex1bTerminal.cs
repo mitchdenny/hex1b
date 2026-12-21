@@ -1600,6 +1600,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 Hmp1ScrollbackState? scrollbackState = null;
                 Hmp1CommandMarkState? commandMarkState = null;
                 Hmp1WorkloadAdapter? remoteSource = null;
+                var hasLocalReset = false;
                 var isStateSync = false;
                 var keyboardQueryEpoch = 0;
                 var popsAppKeyboard = false;
@@ -1617,6 +1618,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     scrollbackState = item.ScrollbackState;
                     commandMarkState = item.CommandMarkState;
                     remoteSource = item.Source;
+                    hasLocalReset = item.HasLocalReset;
                     isStateSync = item.IsStateSync;
                     data = item.Bytes;
                 }
@@ -1675,7 +1677,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 if (isStateSync)
                 {
                     await ApplyHmp1ReplayAsync(data, remoteState, activityState, scrollbackState, commandMarkState,
-                        programStatusState, ct);
+                        programStatusState, remoteSource, hasLocalReset, ct);
                     remoteSource?.CompleteInitialReplay(null);
                     continue;
                 }
@@ -1698,7 +1700,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     // Native/raw presentations own the original workload bytes. Forward each
                     // read before framing, decoding, filters, raster work, or snapshots.
                     var passthroughStarted = Stopwatch.GetTimestamp();
-                    await WriteAppPresentationAsync(data, keyboardQueryEpoch, popsAppKeyboard, ct);
+                    await WriteAppPresentationAsync(data, keyboardQueryEpoch, popsAppKeyboard, remoteSource, hasLocalReset, ct);
                     _metrics.TerminalRawPassthroughDuration.Record(
                         Stopwatch.GetElapsedTime(passthroughStarted).TotalMilliseconds);
                     _metrics.TerminalOutputBytes.Record(data.Length);
@@ -1769,7 +1771,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         if (_disposed)
                             continue;
                         var filteredBytes = Tokens.AnsiTokenUtf8Serializer.Serialize(filteredTokens);
-                        await WriteAppPresentationAsync(filteredBytes, keyboardQueryEpoch, popsAppKeyboard, ct);
+                        await WriteAppPresentationAsync(filteredBytes, keyboardQueryEpoch, popsAppKeyboard, remoteSource, hasLocalReset, ct);
                         _metrics.TerminalOutputBytes.Record(filteredBytes.Length);
                     }
                 }

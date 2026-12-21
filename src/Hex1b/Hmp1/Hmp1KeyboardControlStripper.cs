@@ -17,6 +17,13 @@ internal sealed class Hmp1KeyboardControlStripper : IHmp1KeyboardControlSink
 
     public void Reset() => _scanner.Reset();
 
+    internal ReadOnlyMemory<byte> Finish()
+    {
+        _output.ResetWrittenCount();
+        _scanner.Finish(this);
+        return _output.WrittenSpan.ToArray();
+    }
+
     /// <summary>
     /// Filters <paramref name="data"/>. Returns the input instance unchanged
     /// when nothing was removed or held back.

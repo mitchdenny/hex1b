@@ -278,12 +278,17 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
     /// where a caller's <c>handshakeCts.CancelAfter(...)</c> would also tear
     /// down the read pump after the handshake had already succeeded.
     /// </remarks>
-    public async Task ConnectAsync(CancellationToken ct)
+    public Task ConnectAsync(CancellationToken ct) => ConnectForPresentationAsync(ct, requestKittyKeyboard: false);
+
+    internal static bool IsBytePresentation(IHex1bTerminalPresentationAdapter? presentation) =>
+        presentation is not null and not Hmp1PresentationAdapter and not ICellImpactAwarePresentationAdapter;
+
+    internal async Task ConnectForPresentationAsync(CancellationToken ct, bool requestKittyKeyboard)
     {
         Interlocked.Exchange(ref _connectionStarted, 1);
         try
         {
-            await ConnectCoreAsync(ct).ConfigureAwait(false);
+            await ConnectCoreAsync(ct, requestKittyKeyboard).ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -295,7 +300,7 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
         }
     }
 
-    private async Task ConnectCoreAsync(CancellationToken ct)
+    private async Task ConnectCoreAsync(CancellationToken ct, bool requestKittyKeyboard)
     {
         var rawStream = await _options.StreamFactory(ct).ConfigureAwait(false);
 
@@ -315,7 +320,7 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
             _stream,
             _localDisplayName,
             _options.DefaultRole?.ToWireString(),
-            ct, requestedHistoryRows, requestedCommandMarks, programStatus: true, kittyKeyboard: true).ConfigureAwait(false);
+            ct, requestedHistoryRows, requestedCommandMarks, programStatus: true, kittyKeyboard: requestKittyKeyboard).ConfigureAwait(false);
 
         // Read Hello frame
         var helloFrame = await Hmp1Protocol.ReadFrameAsync(_stream, ct).ConfigureAwait(false)
@@ -330,6 +335,8 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
         _programStatus = hello.ProgramStatusVersion == Hmp1ProgramStatusState.Version;
         if (hello.KittyKeyboardVersion != 0 && hello.KittyKeyboardVersion != Hmp1Protocol.KittyKeyboardVersion)
             throw new InvalidDataException("Server selected an unsupported Kitty keyboard capability.");
+        if (hello.KittyKeyboardVersion != 0 && !requestKittyKeyboard)
+            throw new InvalidDataException("Server selected an unrequested Kitty keyboard capability.");
         _kittyKeyboard = hello.KittyKeyboardVersion == Hmp1Protocol.KittyKeyboardVersion;
         if (hello.CommandMarkHistoryVersion != 0)
         {
@@ -444,7 +451,7 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
             if (!bytes.IsEmpty)
                 return bytes;
             if (_outputChannel.Reader.Completion.IsCompleted)
-                break;
+                return _rawKeyboardStripper.Finish();
         }
         return ReadOnlyMemory<byte>.Empty;
     }
@@ -744,9 +751,11 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
 
                     case Hmp1FrameType.Exit:
                         // Server terminal has exited
+                        await FinishLegacyOutputAsync(ct).ConfigureAwait(false);
                         return;
                 }
             }
+            await FinishLegacyOutputAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or InvalidDataException)
@@ -773,6 +782,12 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
             // disconnect callback exists to perform.
             await Hmp1AsyncCallback.InvokeAsync(OnDisconnected, CancellationToken.None).ConfigureAwait(false);
         }
+    }
+
+    private async ValueTask FinishLegacyOutputAsync(CancellationToken ct)
+    {
+        if (!_kittyKeyboard && _legacyKeyboardStripper.HasPending)
+            await _outputChannel.Writer.WriteAsync(new(_legacyKeyboardStripper.Finish()), ct).ConfigureAwait(false);
     }
 
     private async ValueTask HandleRoleChangeAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
