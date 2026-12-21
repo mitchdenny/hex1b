@@ -6,6 +6,8 @@ namespace Hex1b.Input;
 /// </summary>
 public sealed class InputBindingsBuilder
 {
+    internal bool IncludeHeldBindings { get; init; } = true;
+
     private readonly List<InputBinding> _bindings = [];
     private readonly List<CharacterBinding> _characterBindings = [];
     private readonly List<MouseBinding> _mouseBindings = [];
@@ -55,6 +57,18 @@ public sealed class InputBindingsBuilder
     /// Starts building a key step with Alt modifier.
     /// </summary>
     public KeyStepBuilder Alt() => new KeyStepBuilder(this).Alt();
+
+    /// <summary>Starts building a key step with the Super modifier.</summary>
+    /// <returns>The key step builder.</returns>
+    public KeyStepBuilder Super() => new KeyStepBuilder(this).Super();
+
+    /// <summary>Starts building a key step with the Hyper modifier.</summary>
+    /// <returns>The key step builder.</returns>
+    public KeyStepBuilder Hyper() => new KeyStepBuilder(this).Hyper();
+
+    /// <summary>Starts building a key step with the Meta modifier.</summary>
+    /// <returns>The key step builder.</returns>
+    public KeyStepBuilder Meta() => new KeyStepBuilder(this).Meta();
 
     /// <summary>
     /// Starts building a key step with the given key (no modifiers).
