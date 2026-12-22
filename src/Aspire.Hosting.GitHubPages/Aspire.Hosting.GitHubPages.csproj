@@ -12,6 +12,7 @@
     <PackageReference Include="Aspire.Hosting.JavaScript" />
     <PackageReference Include="MessagePack" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="YamlDotNet" />
     <InternalsVisibleTo Include="Aspire.Hosting.GitHubPages.Tests" />
   </ItemGroup>
 </Project>
