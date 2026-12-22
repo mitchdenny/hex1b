@@ -338,6 +338,33 @@ public class Hmp1KittyKeyboardTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Handshake_WebTerminalView_OffersKittyAndFollowsServerSelection(bool serverSelects)
+    {
+        using var ct = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        ct.CancelAfter(Timeout);
+        var streams = CreateStreams();
+        await using var wire = streams.Server;
+        await using var view = new Hwt1PresentationAdapter(40, 12);
+        await using var mirror = Hex1bTerminal.CreateBuilder().WithHmp1Stream(streams.Client)
+            .WithPresentation(view).Build();
+
+        var running = mirror.RunAsync(ct.Token);
+        var hello = await Hmp1Protocol.ReadFrameAsync(wire, ct.Token);
+        using (var json = JsonDocument.Parse(hello!.Value.Payload))
+            Assert.AreEqual(1, json.RootElement.GetProperty("kittyKeyboardVersion").GetInt32());
+        // An older producer never selects the capability; its keyboard controls are then removed.
+        await Hmp1Protocol.WriteHelloAsync(wire, 40, 12, "server", null, [], ct.Token, kittyKeyboard: serverSelects);
+        await WriteSyncAsync(wire, "\x1b[>11uREADY");
+        await WaitAsync(mirror, s => s.ContainsText("READY"), "ready");
+        using (var snapshot = mirror.CreateSnapshot())
+            Assert.AreEqual(serverSelects ? 11 : 0, (int)snapshot.KittyKeyboardFlags);
+        await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.Exit, ReadOnlyMemory<byte>.Empty, ct.Token);
+        await running.WaitAsync(ct.Token);
+    }
+
+    [TestMethod]
     public async Task Output_LegacyProducerEof_PreservesIncompleteNonKeyboardBytes()
     {
         using var ct = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

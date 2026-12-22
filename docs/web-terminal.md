@@ -170,6 +170,12 @@ preserving the strategy and internal graphics-anchor mapping. HMP1 screen replay
 preserves soft line breaks, but the protocol does not negotiate a reflow strategy:
 hosts of other replicas must configure matching policies themselves.
 
+The relay connects with `WithHmp1Stream`, which offers HMP1 Kitty keyboard
+presentation for an `Hwt1PresentationAdapter`. The replica then tracks the
+producer's keyboard stacks, including the `StateSync` replay on a late join,
+so `kittyKeyboardFlags` and browser key encoding match a direct view. A replica
+connected with `Hmp1WorkloadAdapter.ConnectAsync` negotiates legacy input.
+
 Ghostty reflow preserves hard line breaks while rewrapping soft continuations,
 including retained scrollback, styled and wide/combining text, and cursor and
 saved-cursor insertion positions. Retention remains bounded by the configured

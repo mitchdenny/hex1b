@@ -277,11 +277,26 @@ public sealed class Hmp1WorkloadAdapter : IHex1bTerminalWorkloadAdapter, IHmp1Co
     /// to <see cref="DisposeAsync"/>. This avoids the historical foot-gun
     /// where a caller's <c>handshakeCts.CancelAfter(...)</c> would also tear
     /// down the read pump after the handshake had already succeeded.
+    /// <para>
+    /// This method has no presentation to consult, so it negotiates legacy keyboard
+    /// input. Use the <c>WithHmp1Client</c> builder overloads to offer Kitty keyboard
+    /// presentation for a host console or web terminal view.
+    /// </para>
     /// </remarks>
     public Task ConnectAsync(CancellationToken ct) => ConnectForPresentationAsync(ct, requestKittyKeyboard: false);
 
     internal static bool IsBytePresentation(IHex1bTerminalPresentationAdapter? presentation) =>
         presentation is not null and not Hmp1PresentationAdapter and not ICellImpactAwarePresentationAdapter;
+
+    /// <summary>
+    /// Whether a viewer terminal presenting through <paramref name="presentation"/> can carry the
+    /// producer's Kitty keyboard stacks to its user. A byte presentation must declare support
+    /// (after raw-mode entry and console detection). An HWT1 view always can: the viewer terminal
+    /// models the remote stacks, sends their flags in frame metadata and encodes browser keys from them.
+    /// </summary>
+    internal static bool CanPresentKittyKeyboard(IHex1bTerminalPresentationAdapter? presentation) =>
+        presentation is Hwt1PresentationAdapter ||
+        (presentation?.Capabilities.SupportsKittyKeyboard == true && IsBytePresentation(presentation));
 
     internal async Task ConnectForPresentationAsync(CancellationToken ct, bool requestKittyKeyboard)
     {

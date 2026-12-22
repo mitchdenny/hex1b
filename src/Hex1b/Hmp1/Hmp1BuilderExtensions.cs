@@ -148,8 +148,7 @@ public static class Hmp1BuilderExtensions
             Func<CancellationToken, Task<int>> runCallback = async ct =>
             {
                 // RunWorkloadAsync waits for raw-mode entry, including console detection.
-                await adapter.ConnectForPresentationAsync(ct, presentation?.Capabilities.SupportsKittyKeyboard == true &&
-                    Hmp1WorkloadAdapter.IsBytePresentation(presentation));
+                await adapter.ConnectForPresentationAsync(ct, Hmp1WorkloadAdapter.CanPresentKittyKeyboard(presentation));
 
                 // Use the adapter's TCS-backed DisconnectedTask instead of
                 // subscribing to an event — keeps this internal wait

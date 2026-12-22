@@ -262,6 +262,118 @@ public class WebTerminalDemoRelayTests
             Hmp1BrowserView.CreateAsync(server, "closed", TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [TestMethod]
+    public async Task Relay_KittyProducer_BrowserReceivesFlagsAndSendsEncodedPressAndRelease()
+    {
+        await using var workload = new RawWorkload();
+        await using var server = new Hmp1PresentationAdapter(20, 10);
+        await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
+            .WithPresentation(server).WithDimensions(20, 10).Build();
+        var ct = TestContext.Current.CancellationToken;
+        await using var relay = await Hmp1BrowserView.CreateAsync(server, "kitty-relay", ct);
+        // A legacy HMP1 peer on the same producer keeps receiving no keyboard controls.
+        var legacyStreams = DuplexPipeStream.CreatePair();
+        await using var legacyServerStream = legacyStreams.Item1;
+        await using var legacyClientStream = legacyStreams.Item2;
+        await using var legacyClient = new Hmp1WorkloadAdapter(new Hmp1ClientOptions
+        {
+            StreamFactory = _ => Task.FromResult(legacyClientStream)
+        });
+        var accepting = server.AddClient(legacyServerStream, ct);
+        await legacyClient.ConnectAsync(ct);
+        await using var legacyHandle = await accepting;
+        await using var legacy = Hex1bTerminal.CreateBuilder().WithWorkload(legacyClient)
+            .WithHeadless().WithDimensions(20, 10).Build();
+
+        workload.Emit("\x1b[>11uREADY");
+        await ReadUntilAsync(relay.Presentation, frame => frame.GetProperty("kittyKeyboardFlags").GetInt32() == 11);
+        await PressAndReleaseAsync(relay.Presentation, ct);
+        await workload.ExpectInputAsync("\x1b[97u\x1b[97;1:3u");
+        await WaitForTextAsync(legacy, "READY");
+        using (var snapshot = legacy.CreateSnapshot())
+            Assert.AreEqual(KittyKeyboardFlags.None, snapshot.KittyKeyboardFlags);
+
+        workload.Emit("\x1b[<uPOPPED");
+        await ReadUntilAsync(relay.Presentation, frame => frame.GetProperty("kittyKeyboardFlags").GetInt32() == 0);
+        await PressAndReleaseAsync(relay.Presentation, ct);
+        await workload.ExpectInputAsync("a");
+    }
+
+    [TestMethod]
+    public async Task Relay_LateJoinOnKittyProducer_StateSyncRestoresFlagsPerScreen()
+    {
+        await using var workload = new RawWorkload();
+        await using var server = new Hmp1PresentationAdapter(20, 10);
+        await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
+            .WithPresentation(server).WithDimensions(20, 10).Build();
+        workload.Emit("\x1b[>1u\x1b[?1049h\x1b[>11uEARLY");
+        await WaitForTextAsync(producer, "EARLY");
+        var ct = TestContext.Current.CancellationToken;
+
+        await using var relay = await Hmp1BrowserView.CreateAsync(server, "late-kitty", ct);
+        await ReadUntilAsync(relay.Presentation, frame => frame.GetProperty("kittyKeyboardFlags").GetInt32() == 11);
+        await PressAndReleaseAsync(relay.Presentation, ct);
+        await workload.ExpectInputAsync("\x1b[97u\x1b[97;1:3u");
+
+        // Leaving the alternate screen restores the main stack replayed by StateSync.
+        workload.Emit("\x1b[?1049lMAIN");
+        await ReadUntilAsync(relay.Presentation, frame => frame.GetProperty("kittyKeyboardFlags").GetInt32() == 1);
+        await relay.Presentation.HandleMessageAsync(
+            """{"type":"key","key":"Escape","code":"Escape","eventType":"press"}"""u8.ToArray(), ct);
+        await workload.ExpectInputAsync("\x1b[27u");
+    }
+
+    private static async Task PressAndReleaseAsync(Hwt1PresentationAdapter view, CancellationToken ct)
+    {
+        await view.HandleMessageAsync("""{"type":"key","key":"a","code":"KeyA","eventType":"press"}"""u8.ToArray(), ct);
+        await view.HandleMessageAsync("""{"type":"key","key":"a","code":"KeyA","eventType":"release"}"""u8.ToArray(), ct);
+    }
+
+    private static async Task WaitForTextAsync(Hex1bTerminal terminal, string text)
+    {
+        using var snapshot = await new Hex1bTerminalInputSequenceBuilder()
+            .WaitUntil(s => s.ContainsText(text), TimeSpan.FromSeconds(5), text)
+            .Build().ApplyAsync(terminal, TestContext.Current.CancellationToken);
+    }
+
+    private sealed class RawWorkload : IHex1bTerminalWorkloadAdapter
+    {
+        private readonly System.Threading.Channels.Channel<byte[]> _output =
+            System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        private readonly System.Threading.Channels.Channel<byte[]> _input =
+            System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        public event Action? Disconnected;
+
+        public void Emit(string text) => _output.Writer.TryWrite(Encoding.UTF8.GetBytes(text));
+
+        public async Task ExpectInputAsync(string expected)
+        {
+            var length = expected.Length;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var text = new StringBuilder();
+            while (text.Length < length)
+                text.Append(Encoding.UTF8.GetString(await _input.Reader.ReadAsync(timeout.Token)));
+            Assert.AreEqual(expected, text.ToString());
+        }
+
+        public async ValueTask<ReadOnlyMemory<byte>> ReadOutputAsync(CancellationToken ct = default)
+            => await _output.Reader.ReadAsync(ct);
+
+        public ValueTask WriteInputAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+            => _input.Writer.WriteAsync(data.ToArray(), ct);
+
+        public ValueTask ResizeAsync(int width, int height, CancellationToken ct = default) => ValueTask.CompletedTask;
+
+        public ValueTask DisposeAsync()
+        {
+            _output.Writer.TryComplete();
+            _input.Writer.TryComplete();
+            Disconnected?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private static async Task<JsonElement> ReadUntilAsync(Hwt1PresentationAdapter view, Func<JsonElement, bool> predicate)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

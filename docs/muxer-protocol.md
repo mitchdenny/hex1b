@@ -696,12 +696,19 @@ to the low seven bits); excessive pops empty the stack.
 **Viewer (client).**
 
 - The `WithHmp1Client` builder path offers Kitty keyboard presentation only
-  after raw-mode entry confirms that the byte presentation supports it.
-  `WithKittyKeyboard(false)` keeps the default console in legacy mode even
-  on a compatible terminal. When supplying a `ConsolePresentationAdapter`
-  explicitly, set the opt-out on that adapter. Connections opened directly
-  with `Hmp1WorkloadAdapter.ConnectAsync` have no host declaration and request
-  legacy mode. A server must not select a capability the viewer did not offer.
+  when the viewer's presentation can carry it to the user:
+  - a byte presentation, after raw-mode entry confirms that it supports Kitty.
+    `WithKittyKeyboard(false)` keeps the default console in legacy mode even
+    on a compatible terminal. When supplying a `ConsolePresentationAdapter`
+    explicitly, set the opt-out on that adapter.
+  - an `Hwt1PresentationAdapter` (web terminal). The viewer terminal models
+    the remote stacks, reports their flags in HWT1 frame metadata, and encodes
+    browser keys with them. No host terminal is involved, so the host-entry
+    rules below do not apply.
+  Other presentations, and connections opened directly with
+  `Hmp1WorkloadAdapter.ConnectAsync`, have no presentation declaration and
+  request legacy mode. A server must not select a capability the viewer did
+  not offer.
 - A viewer that negotiated Kitty keyboard presentation tracks the remote stacks itself and does not
   forward remote controls to its physical host. It pushes one owned host entry on
   first output and keeps that entry's flags equal to the remote active screen's
