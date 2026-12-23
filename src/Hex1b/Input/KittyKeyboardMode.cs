@@ -23,6 +23,8 @@ internal sealed class KittyKeyboardMode
 
     internal void Reset() => _stack.Clear();
 
+    internal KittyKeyboardFlags[] CaptureStack() => [.. _stack];
+
     internal bool Apply(string sequence, out bool query)
     {
         query = false;

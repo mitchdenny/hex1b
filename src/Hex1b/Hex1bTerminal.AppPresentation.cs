@@ -10,8 +10,122 @@ public sealed partial class Hex1bTerminal
     // Query epoch of the oldest input still pending in the presentation parser.
     private int _pendingInputQueryEpoch;
 
-    private async ValueTask WriteAppPresentationAsync(ReadOnlyMemory<byte> data, int queryEpoch, bool popsKeyboard, CancellationToken ct)
+    private Hmp1KeyboardPresentation? _hmp1KeyboardPresentation;
+    private Hmp1WorkloadAdapter? _hmp1KeyboardSource;
+    private Exception? _hmp1KeyboardRestoreFailure;
+    private bool _hmp1KeyboardPresentationClosed;
+
+    private bool UsesHmp1KeyboardPresentation =>
+        _workload is IHmp1TerminalOutputSource && Hmp1WorkloadAdapter.IsBytePresentation(_presentation);
+
+    private async ValueTask WriteHmp1PresentationAsync(
+        ReadOnlyMemory<byte> data, bool stateSync, Hmp1WorkloadAdapter? source, bool hasLocalReset, CancellationToken ct)
     {
+        if (_rawModeEntryTask is not null)
+            await _rawModeEntryTask.WaitAsync(ct);
+        await _appPresentationLock.WaitAsync(ct);
+        try
+        {
+            if (_disposed || _hmp1KeyboardPresentationClosed)
+                return;
+            if (_hmp1KeyboardSource is not null && !ReferenceEquals(_hmp1KeyboardSource, source))
+                await TryPopHmp1KeyboardEntryOnDisconnectAsync();
+            if (source?.KittyKeyboardNegotiated != true)
+            {
+                if (hasLocalReset && _presentation!.Capabilities.SupportsKittyKeyboard && data.Span.StartsWith("\u001bc"u8))
+                {
+                    // This RIS belongs to the local workload switch, not the legacy wire.
+                    var reset = System.Text.Encoding.ASCII.GetBytes(Hmp1KeyboardPresentation.FullResetReplacement);
+                    var output = new byte[reset.Length + data.Length - 2];
+                    reset.CopyTo(output, 0);
+                    data.Span[2..].CopyTo(output.AsSpan(reset.Length));
+                    data = output;
+                }
+                await _presentation!.WriteOutputAsync(data, ct);
+                return;
+            }
+            _hmp1KeyboardPresentation ??= new Hmp1KeyboardPresentation(_presentation!.Capabilities.SupportsKittyKeyboard);
+            _hmp1KeyboardSource = source;
+            await _hmp1KeyboardPresentation.WriteAsync(_presentation!, data, stateSync, ct);
+        }
+        finally
+        {
+            _appPresentationLock.Release();
+        }
+    }
+
+    private async ValueTask CompleteHmp1KeyboardPresentationAsync()
+    {
+        if (!UsesHmp1KeyboardPresentation)
+            return;
+        await _appPresentationLock.WaitAsync();
+        try
+        {
+            _hmp1KeyboardPresentationClosed = true;
+            await TryPopHmp1KeyboardEntryOnDisconnectAsync();
+            var earlier = _hmp1KeyboardRestoreFailure;
+            _hmp1KeyboardRestoreFailure = null;
+            if (earlier is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(earlier);
+        }
+        finally
+        {
+            _appPresentationLock.Release();
+        }
+    }
+
+    private async ValueTask CompleteHmp1KeyboardPresentationOnDisconnectAsync()
+    {
+        await _appPresentationLock.WaitAsync();
+        try
+        {
+            await TryPopHmp1KeyboardEntryOnDisconnectAsync();
+        }
+        finally
+        {
+            _appPresentationLock.Release();
+        }
+    }
+
+    // Called with the presentation lock; a failed write isn't safe to retry.
+    private async ValueTask TryPopHmp1KeyboardEntryOnDisconnectAsync()
+    {
+        _hmp1KeyboardSource = null;
+        if (_hmp1KeyboardPresentation is null || _presentation is null)
+            return;
+        try
+        {
+            await _hmp1KeyboardPresentation.CompleteAsync(_presentation);
+        }
+        catch (Exception ex)
+        {
+            _hmp1KeyboardRestoreFailure ??= new IOException(
+                "Failed to pop the HMP1 viewer's Kitty keyboard entry from the host; the host stack may retain it.", ex);
+        }
+    }
+
+    private async ValueTask<Exception?> TryCompleteHmp1KeyboardPresentationAsync()
+    {
+        try
+        {
+            await CompleteHmp1KeyboardPresentationAsync();
+            return null;
+        }
+        catch (IOException ex)
+        {
+            return ex;
+        }
+    }
+
+    private async ValueTask WriteAppPresentationAsync(
+        ReadOnlyMemory<byte> data, int queryEpoch, bool popsKeyboard, Hmp1WorkloadAdapter? remoteSource,
+        bool hasLocalReset, CancellationToken ct)
+    {
+        if (UsesHmp1KeyboardPresentation)
+        {
+            await WriteHmp1PresentationAsync(data, stateSync: false, remoteSource, hasLocalReset, ct);
+            return;
+        }
         if (_workload is not Hex1bAppWorkloadAdapter appAdapter)
         {
             await _presentation!.WriteOutputAsync(data, ct);

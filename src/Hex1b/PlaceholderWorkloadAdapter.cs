@@ -248,7 +248,7 @@ internal sealed class PlaceholderWorkloadAdapter : IHex1bTerminalWorkloadAdapter
                     {
                         if (swapToken != _swapCts.Token) continue;
                         _outputOwner = new(active, swapToken);
-                        return new(ResetSequence, State: state);
+                        return new(ResetSequence, State: state, HasLocalReset: true);
                     }
                 }
             }
@@ -289,7 +289,7 @@ internal sealed class PlaceholderWorkloadAdapter : IHex1bTerminalWorkloadAdapter
                     var combined = new byte[ResetSequence.Length + output.Bytes.Length];
                     ResetSequence.Span.CopyTo(combined);
                     output.Bytes.Span.CopyTo(combined.AsSpan(ResetSequence.Length));
-                    output = output with { Bytes = combined };
+                    output = output with { Bytes = combined, HasLocalReset = true };
                 }
                 lock (_swapLock)
                 {

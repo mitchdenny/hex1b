@@ -28,6 +28,9 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
     /// </remarks>
     public KittyKeyboardFlags KittyKeyboardFlags { get; }
 
+    internal KittyKeyboardFlags[] MainKittyKeyboardStack { get; }
+    internal KittyKeyboardFlags[] AlternateKittyKeyboardStack { get; }
+
     internal Hex1bTerminalSnapshot(Hex1bTerminal terminal)
         : this(terminal, scrollbackLines: 0, scrollbackWidth: ScrollbackWidth.CurrentTerminal, voidCell: TerminalCell.Empty)
     {
@@ -48,6 +51,8 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         CursorY = state.CursorY;
         InAlternateScreen = state.InAlternateScreen;
         KittyKeyboardFlags = state.KittyKeyboardFlags;
+        MainKittyKeyboardStack = state.MainKittyKeyboardStack;
+        AlternateKittyKeyboardStack = state.AlternateKittyKeyboardStack;
         CursorVisible = state.CursorVisible;
         BracketedPasteEnabled = state.BracketedPasteEnabled;
         ApplicationCursorKeysEnabled = state.ApplicationCursorKeysEnabled;
