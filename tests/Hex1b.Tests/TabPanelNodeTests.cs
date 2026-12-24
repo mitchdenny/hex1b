@@ -583,28 +583,26 @@ public class TabPanelNodeTests
         Assert.IsTrue(file1Pos.HasValue, "Should find File1.cs in tree");
 
         // First try a single click to verify mouse routing works
-        var snapshot2 = await new Hex1bTerminalInputSequenceBuilder()
+        await new Hex1bTerminalInputSequenceBuilder()
             .MouseMoveTo(file1Pos.Value.x, file1Pos.Value.y)
             .Click()
-            .Wait(TimeSpan.FromMilliseconds(200))
+            .WaitUntil(_ => Volatile.Read(ref clickedCalled), TimeSpan.FromSeconds(5),
+                $"OnClicked to be called by click at ({file1Pos.Value.x}, {file1Pos.Value.y})")
             .Capture("afterClick")
             .Build()
             .ApplyWithCaptureAsync(terminal, TestContext.Current.CancellationToken);
 
-        Assert.IsTrue(clickedCalled, $"OnClicked should have been called by click at ({file1Pos.Value.x}, {file1Pos.Value.y})");
+        Assert.IsFalse(Volatile.Read(ref activatedCalled), "A single click should not activate the item");
 
         // Now double-click to activate
-        var snapshot3 = await new Hex1bTerminalInputSequenceBuilder()
+        await new Hex1bTerminalInputSequenceBuilder()
             .MouseMoveTo(file1Pos.Value.x, file1Pos.Value.y)
             .DoubleClick()
-            .Wait(TimeSpan.FromMilliseconds(200))
+            .WaitUntil(_ => Volatile.Read(ref activatedCalled), TimeSpan.FromSeconds(5),
+                "OnActivated to be called by double-click")
             .Capture("afterDoubleClick")
             .Build()
             .ApplyWithCaptureAsync(terminal, TestContext.Current.CancellationToken);
-
-        Assert.IsTrue(activatedCalled, "OnActivated should have been called by double-click");
-        TestSeq.Single(openDocs);
-        Assert.AreEqual("File1.cs", openDocs[0].Name);
 
         // Now verify content update
         var snapshot4 = await new Hex1bTerminalInputSequenceBuilder()
@@ -613,7 +611,9 @@ public class TabPanelNodeTests
             .Ctrl().Key(Hex1bKey.C)
             .Build()
             .ApplyWithCaptureAsync(terminal, TestContext.Current.CancellationToken);
-        
+
+        TestSeq.Single(openDocs);
+        Assert.AreEqual("File1.cs", openDocs[0].Name);
         Assert.IsTrue(snapshot4.ContainsText("File1.cs"), "Tab should show File1.cs");
         Assert.IsTrue(snapshot4.ContainsText("Content of File 1"), "Content area should show file content");
 
